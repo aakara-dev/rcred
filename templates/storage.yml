@@ -1,0 +1,10 @@
+# Storage account key. Line 1 of the secret = access key.
+username: 
+subscription: 
+env: 
+resource_group: 
+aliases: 
+expires: 
+url: 
+AZURE_STORAGE_ACCOUNT: 
+env_password: AZURE_STORAGE_KEY

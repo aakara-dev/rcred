@@ -1,0 +1,12 @@
+# Database login (Oracle, Postgres, SQL Server). Line 1 of the secret = password.
+username: 
+host: 
+port: 
+database: 
+env: 
+aliases: 
+expires: 
+PGHOST: 
+PGUSER: 
+PGDATABASE: 
+env_password: PGPASSWORD

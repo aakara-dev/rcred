@@ -1,0 +1,456 @@
+#!/usr/bin/env bash
+# cred - fuzzy, clipboard-first CLI over a gopass (age) store.
+set -euo pipefail
+
+readonly INDEX_PATH="_cred/index"
+readonly INDEX_HEADER="cred-index v1"
+readonly INDEXED_KEYS=(aliases username subscription env tags description expires)
+
+CRED_HOME="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+CRED_TEMPLATES="${CRED_TEMPLATES:-${HOME}/.config/cred/templates}"
+[[ -d "${CRED_TEMPLATES}" ]] || CRED_TEMPLATES="${CRED_HOME}/templates"
+
+die() {
+  printf 'cred: %s\n' "$*" >&2
+  exit 1
+}
+info() { printf 'cred: %s\n' "$*" >&2; }
+
+need() {
+  local c
+  for c in "$@"; do
+    command -v "${c}" >/dev/null 2>&1 || die "missing dependency: ${c}"
+  done
+}
+
+usage() {
+  cat <<'EOF'
+Usage: cred [command] [args]
+
+  cred [query]                 fuzzy-pick a secret; Enter copies password
+                                 ctrl-u copy username   ctrl-f pick a field
+                                 ctrl-o open url         ctrl-/ toggle metadata preview
+  cred get <path> [field]      copy password (or field) without the picker
+  cred ls [query]              list matching paths (non-interactive, fuzzy)
+  cred add [kind] [path]       create a secret from a template (sp, storage, db, web, pat)
+  cred edit <path>             edit in $EDITOR, then reindex
+  cred mv <from> <to>          move/rename, then reindex
+  cred rm <path>               delete, then reindex
+  cred run <path> -- <cmd...>  run cmd with the secret's ALL_CAPS keys as env vars
+  cred expiring [days]         secrets whose 'expires:' is within N days (default 30)
+  cred audit                   gopass audit + entries missing an 'expires:' date
+  cred reindex                 rebuild the encrypted search index
+  cred sync                    pull/push the store to its git remote
+  cred remote [path]           show or switch the git remote (e.g. iCloud -> OneDrive)
+  cred recovery-add <age1...>  add an offline recovery key as recipient and re-encrypt
+  cred recovery-check <key>    verify the recovery key alone can decrypt every secret
+  cred lock                    clear clipboard and lock the age agent
+  cred import <file.csv>       one-time import (columns: path,password,<any metadata>)
+  cred file-put <file> <path>  store any file (kubeconfig, .pem, .pfx, keytab) encrypted
+  cred file-get <path> <dest>  restore a stored file (mode 600, never overwrites)
+  cred ssh-import <key> <path> store an SSH private key (+ .pub if present)
+  cred ssh-load <path> [ttl]   load a stored SSH key into ssh-agent without writing it to disk
+EOF
+}
+
+# Parsed body of a secret with the password suppressed.
+safe_show() {
+  gopass show --safe --nofuzzysearch "$1" </dev/null 2>/dev/null || true
+  printf '\n'
+}
+
+field_of() {
+  local body="$1" key="$2" line
+  while IFS= read -r line; do
+    if [[ "${line}" == "${key}: "* ]]; then
+      printf '%s' "${line#"${key}: "}"
+      return 0
+    fi
+  done <<<"${body}"
+  return 1
+}
+
+exists() {
+  gopass ls --flat 2>/dev/null | grep -Fxq -- "$1"
+}
+
+cmd_reindex() {
+  local path body key val row
+  local -a rows=()
+  while IFS= read -r path; do
+    [[ -z "${path}" || "${path}" == _cred/* ]] && continue
+    body="$(safe_show "${path}")"
+    row="${path}"
+    for key in "${INDEXED_KEYS[@]}"; do
+      val="$(field_of "${body}" "${key}" || true)"
+      row+=$'\t'"${val//$'\t'/ }"
+    done
+    rows+=("${row}")
+  done < <(gopass ls --flat 2>/dev/null)
+
+  local new old
+  new="$(
+    printf '%s\n' "${INDEX_HEADER}"
+    if ((${#rows[@]})); then printf '%s\n' "${rows[@]}"; fi
+  )"
+  old="$(gopass show --noparsing --nofuzzysearch "${INDEX_PATH}" 2>/dev/null || true)"
+  # Only commit when changed, so two machines don't fight over the index file.
+  if [[ "${new}" != "${old}" ]]; then
+    printf '%s\n' "${new}" | gopass insert --multiline --force "${INDEX_PATH}" >/dev/null 2>&1 ||
+      die "failed to write index"
+  fi
+  info "indexed ${#rows[@]} secrets"
+}
+
+# Index rows, plus any path added outside cred (so nothing is ever unfindable).
+read_index() {
+  local idx
+  idx="$(gopass show --noparsing --nofuzzysearch "${INDEX_PATH}" 2>/dev/null | tail -n +2 || true)"
+  awk -F'\t' -v OFS='\t' '
+    NR == FNR { if ($1 != "") { seen[$1] = 1; print }; next }
+    $0 !~ /^_cred\// && !($0 in seen) { print $0 }
+  ' <(printf '%s\n' "${idx}") <(gopass ls --flat 2>/dev/null)
+}
+
+is_file_secret() {
+  [[ "$(safe_show "$1")" == Content-Disposition:* ]]
+}
+
+copy() {
+  local path="$1" field="${2:-}"
+  is_file_secret "${path}" && die "${path} is a file secret: use cred file-get or cred ssh-load"
+  if [[ -n "${field}" ]]; then
+    gopass show --clip --nofuzzysearch "${path}" "${field}" >&2
+  else
+    gopass show --clip --nofuzzysearch "${path}" >&2
+  fi
+}
+
+pick_field() {
+  local path="$1" body key
+  body="$(safe_show "${path}")"
+  key="$(sed -n 's/^\([^:[:space:]][^:]*\): .*/\1/p' <<<"${body}" |
+    fzf --height=40% --reverse --prompt="field> " --header="${path}")" || return 0
+  [[ -n "${key}" ]] && copy "${path}" "${key}"
+}
+
+cmd_pick() {
+  need fzf
+  local out key path url
+  out="$(read_index | fzf \
+    --height=60% --reverse --ansi \
+    --delimiter=$'\t' --with-nth=1,2,3 --nth=1.. \
+    --tabstop=2 --query="$*" --select-1 --exit-0 \
+    --prompt="cred> " \
+    --header="enter: password | ctrl-u: username | ctrl-f: field | ctrl-o: url | ctrl-/: preview" \
+    --expect=enter,ctrl-u,ctrl-f,ctrl-o \
+    --preview='gopass show --safe --nofuzzysearch {1} </dev/null 2>/dev/null | awk "NR==1 && /^Content-Disposition:/ { print \"<file secret: use cred file-get / ssh-load>\"; exit } { print }"' \
+    --preview-window=right:50%:hidden:wrap \
+    --bind='ctrl-/:toggle-preview')" || true
+  [[ -z "${out}" ]] && return 0
+
+  key="$(head -n1 <<<"${out}")"
+  path="$(sed -n '2p' <<<"${out}" | cut -f1)"
+  [[ -z "${path}" ]] && return 0
+
+  case "${key}" in
+    ctrl-u) copy "${path}" username ;;
+    ctrl-f) pick_field "${path}" ;;
+    ctrl-o)
+      url="$(field_of "$(safe_show "${path}")" url)" || die "no url on ${path}"
+      open "${url}"
+      ;;
+    *) copy "${path}" ;;
+  esac
+}
+
+cmd_ls() {
+  need fzf
+  read_index | fzf --filter="$*" --delimiter=$'\t' --nth=1.. | cut -f1
+}
+
+cmd_get() {
+  [[ $# -ge 1 ]] || die "usage: cred get <path> [field]"
+  exists "$1" || die "no such secret: $1"
+  copy "$@"
+}
+
+prompt() {
+  local label="$1" default="${2:-}" reply
+  read -r -e -p "${label}: " -i "${default}" reply </dev/tty
+  printf '%s' "${reply}"
+}
+
+cmd_add() {
+  local kind="${1:-}" path="${2:-}" tpl line key default val pw pw2
+  if [[ -z "${kind}" ]]; then
+    need fzf
+    kind="$(find "${CRED_TEMPLATES}" -name '*.yml' -exec basename {} .yml \; | sort |
+      fzf --height=40% --reverse --prompt="kind> ")" || return 0
+  fi
+  tpl="${CRED_TEMPLATES}/${kind}.yml"
+  [[ -f "${tpl}" ]] || die "no template: ${tpl}"
+
+  [[ -n "${path}" ]] || path="$(prompt "path (<platform>/<env>/<scope>/<resource>/<kind>)")"
+  [[ -n "${path}" ]] || die "path required"
+  exists "${path}" && die "already exists: ${path} (use cred edit)"
+
+  read -r -s -p "secret (empty = generate): " pw </dev/tty
+  printf '\n' >&2
+  if [[ -z "${pw}" ]]; then
+    pw="$(gopass pwgen --symbols --one-per-line 32 1)"
+    info "generated a 32-char password"
+  else
+    read -r -s -p "confirm: " pw2 </dev/tty
+    printf '\n' >&2
+    [[ "${pw}" == "${pw2}" ]] || die "secrets do not match"
+  fi
+
+  local -a body=()
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    [[ "${line}" =~ ^[[:space:]]*(#|$) ]] && continue
+    key="${line%%:*}"
+    default="${line#*:}"
+    default="${default# }"
+    val="$(prompt "${key}" "${default}")"
+    [[ -n "${val}" ]] && body+=("${key}: ${val}")
+  done <"${tpl}"
+
+  {
+    printf '%s\n' "${pw}"
+    if ((${#body[@]})); then printf '%s\n' "${body[@]}"; fi
+  } | gopass insert --multiline "${path}" >/dev/null
+  unset pw pw2
+  info "saved ${path}"
+  cmd_reindex
+}
+
+cmd_passthrough() {
+  local sub="$1"
+  shift
+  gopass "${sub}" "$@"
+  cmd_reindex
+}
+
+cmd_file_put() {
+  [[ $# -eq 2 && -f "$1" ]] || die "usage: cred file-put <file> <path>"
+  exists "$2" && die "already exists: $2"
+  gopass fscopy "$1" "$2" </dev/null >/dev/null
+  info "stored $1 -> $2 (source file left in place)"
+  cmd_reindex
+}
+
+cmd_file_get() {
+  [[ $# -eq 2 ]] || die "usage: cred file-get <path> <dest-file>"
+  exists "$1" || die "no such secret: $1"
+  [[ -e "$2" ]] && die "refusing to overwrite $2"
+  gopass fscopy "$1" "$2" </dev/null >/dev/null
+  chmod 600 "$2"
+  info "wrote $2 (mode 600)"
+}
+
+# Stores <key> at <path> and <key>.pub (if present) at <path>.pub.
+cmd_ssh_import() {
+  [[ $# -eq 2 && -f "$1" ]] || die "usage: cred ssh-import <private-key-file> <path>"
+  cmd_file_put "$1" "$2"
+  if [[ -f "$1.pub" ]]; then
+    cmd_file_put "$1.pub" "$2.pub"
+  fi
+}
+
+# Loads a stored private key straight into ssh-agent; it never touches disk.
+cmd_ssh_load() {
+  [[ $# -ge 1 ]] || die "usage: cred ssh-load <path> [lifetime, default 8h]"
+  need ssh-add
+  exists "$1" || die "no such secret: $1"
+  gopass cat "$1" </dev/null 2>/dev/null | ssh-add -t "${2:-8h}" -
+}
+
+# Values of the form keyvault://<vault>/<secret> are resolved at runtime via az.
+resolve_value() {
+  local v="$1" vault name
+  if [[ "${v}" == keyvault://* ]]; then
+    need az
+    v="${v#keyvault://}"
+    vault="${v%%/*}"
+    name="${v#*/}"
+    az keyvault secret show --vault-name "${vault}" --name "${name}" --query value -o tsv
+  else
+    printf '%s' "${v}"
+  fi
+}
+
+cmd_run() {
+  [[ $# -ge 3 && "$2" == "--" ]] || die "usage: cred run <path> -- <cmd...>"
+  local path="$1" body line key val pwvar
+  shift 2
+  exists "${path}" || die "no such secret: ${path}"
+  body="$(safe_show "${path}")"
+
+  local -a envs=()
+  while IFS= read -r line; do
+    [[ "${line}" =~ ^([A-Z_][A-Z0-9_]*):\ (.*)$ ]] || continue
+    key="${BASH_REMATCH[1]}"
+    val="$(resolve_value "${BASH_REMATCH[2]}")"
+    envs+=("${key}=${val}")
+  done <<<"${body}"
+
+  if pwvar="$(field_of "${body}" env_password)"; then
+    envs+=("${pwvar}=$(gopass show --password --nofuzzysearch "${path}")")
+  fi
+  ((${#envs[@]})) || die "no ALL_CAPS keys or env_password on ${path}"
+  exec env "${envs[@]}" "$@"
+}
+
+cmd_expiring() {
+  local days="${1:-30}" cutoff today
+  [[ "${days}" =~ ^[0-9]+$ ]] || die "days must be an integer"
+  today="$(date +%Y-%m-%d)"
+  cutoff="$(date -v+"${days}"d +%Y-%m-%d 2>/dev/null || date -d "+${days} days" +%Y-%m-%d)"
+  # Column 8 = expires (see INDEXED_KEYS order).
+  read_index | awk -F'\t' -v c="${cutoff}" -v t="${today}" '
+    $8 ~ /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/ && $8 <= c {
+      printf "%s  %-8s %s\n", $8, ($8 < t ? "EXPIRED" : "due"), $1
+    }' | sort
+}
+
+cmd_audit() {
+  gopass audit || true
+  printf '\nEntries without an expires: date\n'
+  read_index | awk -F'\t' '$8 == "" { print "  " $1 }'
+}
+
+store_dir() {
+  local p
+  p="$(gopass config mounts.path)"
+  printf '%s' "${p/#\~/${GOPASS_HOMEDIR:-${HOME}}}"
+}
+
+# git pull --rebase; conflicts on the index are auto-resolved (it is regenerated),
+# conflicts on real secrets abort the rebase and are left to the user.
+cmd_sync() {
+  local store conflicted before
+  store="$(store_dir)"
+  git -C "${store}" remote get-url origin >/dev/null 2>&1 || die "no origin; set one with: cred remote <path>"
+  before="$(git -C "${store}" rev-parse HEAD)"
+  if ! git -C "${store}" pull --quiet --rebase origin "$(git -C "${store}" branch --show-current)" 2>/dev/null; then
+    while [[ -d "${store}/.git/rebase-merge" || -d "${store}/.git/rebase-apply" ]]; do
+      conflicted="$(git -C "${store}" diff --name-only --diff-filter=U)"
+      if [[ "${conflicted}" != "${INDEX_PATH}.age" ]]; then
+        git -C "${store}" rebase --abort
+        die "conflicting edits to the same secret(s) on two machines:"$'\n'"${conflicted}"$'\n'"resolve in ${store} (git log -p <file>), then cred sync"
+      fi
+      git -C "${store}" checkout --ours -- "${INDEX_PATH}.age"
+      git -C "${store}" add -- "${INDEX_PATH}.age"
+      if git -C "${store}" diff --cached --quiet; then
+        git -C "${store}" rebase --skip >/dev/null 2>&1 || true
+      else
+        GIT_EDITOR=true git -C "${store}" rebase --continue >/dev/null 2>&1 || true
+      fi
+    done
+  fi
+  # Secrets written locally before a recipient change was pulled are not yet
+  # encrypted to the new recipient (e.g. a recovery key added on another Mac).
+  if git -C "${store}" diff --name-only "${before}" HEAD | grep -qx '.age-recipients'; then
+    info "recipients changed: re-encrypting"
+    gopass fsck --decrypt >/dev/null 2>&1 || true
+  fi
+  git -C "${store}" push --quiet -u origin HEAD
+  cmd_reindex
+  info "synced with $(git -C "${store}" remote get-url origin)"
+}
+
+cmd_remote() {
+  local store
+  store="$(store_dir)"
+  if [[ $# -eq 0 ]]; then
+    git -C "${store}" remote -v
+    return
+  fi
+  local url="$1"
+  if [[ ! -d "${url}" ]]; then
+    mkdir -p "$(dirname "${url}")"
+    git init --quiet --bare "${url}"
+    info "created bare repo ${url}"
+  fi
+  if git -C "${store}" remote get-url origin >/dev/null 2>&1; then
+    git -C "${store}" remote set-url origin "${url}"
+  else
+    git -C "${store}" remote add origin "${url}"
+  fi
+  git -C "${store}" push --quiet -u origin HEAD
+  info "origin -> ${url}"
+}
+
+cmd_recovery_add() {
+  [[ "${1:-}" == age1* ]] || die "usage: cred recovery-add <age1... public key>"
+  cmd_sync
+  gopass recipients add --yes "$1"
+  info "re-encrypting all secrets for the new recipient"
+  gopass fsck --decrypt >/dev/null 2>&1 || true
+  cmd_sync
+  info "verify with: cred recovery-check /Volumes/<USB>/cred-recovery.txt"
+}
+
+# Prove the offline key alone (plain age, no gopass) can decrypt every secret.
+cmd_recovery_check() {
+  local keyfile="${1:-}" store f ok=0 bad=0
+  [[ -f "${keyfile}" ]] || die "usage: cred recovery-check <age identity file>"
+  need age
+  store="$(store_dir)"
+  while IFS= read -r -d '' f; do
+    if age -d -i "${keyfile}" "${f}" >/dev/null 2>&1; then
+      ok=$((ok + 1))
+    else
+      bad=$((bad + 1))
+      printf 'NOT decryptable: %s\n' "${f#"${store}"/}"
+    fi
+  done < <(find "${store}" -name '*.age' -not -path '*/.git/*' -print0)
+  info "recovery key decrypts ${ok} secrets, fails on ${bad}"
+  ((bad == 0))
+}
+
+cmd_lock() {
+  pbcopy </dev/null
+  gopass age agent lock 2>/dev/null || true
+  info "clipboard cleared, agent locked"
+}
+
+cmd_import() {
+  [[ -f "${1:-}" ]] || die "usage: cred import <file.csv>"
+  need uv
+  uv run --no-project --quiet python "${CRED_HOME}/lib/cred_import.py" "$@"
+  cmd_reindex
+  info "import done - now securely delete the source: rm -P '$1'"
+}
+
+main() {
+  need gopass
+  local sub="${1:-}"
+  case "${sub}" in
+    -h | --help | help) usage ;;
+    get) shift && cmd_get "$@" ;;
+    ls | find) shift && cmd_ls "$@" ;;
+    add | new) shift && cmd_add "$@" ;;
+    edit) shift && cmd_passthrough edit "$@" ;;
+    mv) shift && cmd_passthrough mv "$@" ;;
+    rm) shift && cmd_passthrough rm "$@" ;;
+    run) shift && cmd_run "$@" ;;
+    expiring) shift && cmd_expiring "$@" ;;
+    audit) cmd_audit ;;
+    reindex) cmd_reindex ;;
+    sync) cmd_sync ;;
+    remote) shift && cmd_remote "$@" ;;
+    recovery-add) shift && cmd_recovery_add "$@" ;;
+    recovery-check) shift && cmd_recovery_check "$@" ;;
+    lock) cmd_lock ;;
+    import) shift && cmd_import "$@" ;;
+    file-put) shift && cmd_file_put "$@" ;;
+    file-get) shift && cmd_file_get "$@" ;;
+    ssh-import) shift && cmd_ssh_import "$@" ;;
+    ssh-load) shift && cmd_ssh_load "$@" ;;
+    *) cmd_pick "$@" ;;
+  esac
+}
+
+main "$@"
