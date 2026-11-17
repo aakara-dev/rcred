@@ -9,7 +9,7 @@
 # that selects metadata only, and Databricks APIs used here return no values.
 #
 # Usage: SUBSCRIPTION_ID=<id> ./export-credential-inventory.sh [--only a,b] [--out DIR]
-# Collectors: entra storage acr keyvault cosmos sas postgres other databricks eck activity
+# Collectors: entra storage acr keyvault cosmos sas postgres other databricks eck activity (+ entra-all, opt-in)
 set -euo pipefail
 
 usage() {
@@ -112,31 +112,107 @@ wanted() { [[ -z "$ONLY" || ",$ONLY," == *",$1,"* ]]; }
 
 # --- Entra ID: app registrations and service principals --------------------
 # Requires Graph Application.Read.All on the runner SP; Azure RBAC Contributor
-# does not grant directory reads.
-collect_entra() {
-  local q='[].{id:id,appId:appId,name:displayName,
-    pw:passwordCredentials[].{keyId:keyId,name:displayName,start:startDateTime,end:endDateTime},
-    kc:keyCredentials[].{keyId:keyId,name:displayName,start:startDateTime,end:endDateTime,type:type,usage:usage}}'
-  local apps sps
-  local creds_filter='
-    .[] | . as $o
-    | (($o.pw // [])[] | {category:($kind+"-secret"), resource_name:$o.name,
-        credential_name:(.name // ""), credential_id:.keyId,
-        created:.start, last_rotated:.start, expires:.end, date_source:"api",
-        notes:("appId=" + $o.appId), resource_id:$o.id}),
-      (($o.kc // [])[] | {category:($kind+"-cert"), resource_name:$o.name,
-        credential_name:(.name // ""), credential_id:.keyId,
-        created:.start, last_rotated:.start, expires:.end, date_source:"api",
-        notes:("appId=" + $o.appId + " type=" + (.type // "") + " usage=" + (.usage // "")),
-        resource_id:$o.id})'
+# does not grant directory reads. The `hint` field is never projected.
+ENTRA_CREDS='pw:passwordCredentials[].{keyId:keyId,name:displayName,start:startDateTime,end:endDateTime},
+  kc:keyCredentials[].{keyId:keyId,name:displayName,start:startDateTime,end:endDateTime,type:type,usage:usage}'
+# Input: array of {id, appId, name, pw, kc, extra?}; $kind is entra-app or entra-sp.
+ENTRA_ROWS='
+  .[] | . as $o
+  | (($o.pw // [])[] | {category:($kind+"-secret"), resource_name:$o.name,
+      credential_name:(.name // ""), credential_id:.keyId,
+      created:.start, last_rotated:.start, expires:.end, date_source:"api",
+      notes:("appId=" + $o.appId + ($o.extra // "")), resource_id:$o.id}),
+    (($o.kc // [])[] | {category:($kind+"-cert"), resource_name:$o.name,
+      credential_name:(.name // ""), credential_id:.keyId,
+      created:.start, last_rotated:.start, expires:.end, date_source:"api",
+      notes:("appId=" + $o.appId + " type=" + (.type // "") + " usage=" + (.usage // "") + ($o.extra // "")),
+      resource_id:$o.id})'
 
-  if apps="$(try entra-apps az ad app list --all --query "$q" -o json)"; then
-    jq --arg kind entra-app "$creds_filter" -c <<<"$apps" >>"$ROWS"
+# Default: only the principals this subscription references. A tenant-wide
+# listing does not scale (hundreds of thousands of apps) and is mostly noise.
+# Sources: service principals with a role assignment at or below the
+# subscription (including inherited from management groups), and object ids
+# in Key Vault access policies. Not seen: apps that reach resources only via
+# keys/SAS, Databricks workspace-local SPs, and apps that only call Graph.
+collect_entra() {
+  local refs="$WORK/entra-refs.jsonl" via="$WORK/entra-via.json" sps="$WORK/entra-sps.jsonl"
+  local resolved="$WORK/entra-resolved.json" body="$WORK/entra-ids.json"
+  local json vaults name rg n i oid appid extra
+  : >"$refs"
+  : >"$sps"
+
+  if json="$(try entra-rbac az role assignment list --all --include-inherited --subscription "$SUB" -o json \
+    --query "[?principalType=='ServicePrincipal'].{oid:principalId,role:roleDefinitionName,scope:scope}")"; then
+    jq -c '.[] | {oid, via:("rbac:" + (.role // "?") + "@"
+      + ((.scope // "") | sub("^/subscriptions/[^/]+"; "") | if . == "" then "/" else . end))}' <<<"$json" >>"$refs"
+  fi
+
+  # Access policies are ignored on RBAC-mode vaults, so only legacy vaults count.
+  if vaults="$(try entra-kv az keyvault list --subscription "$SUB" -o json \
+    --query "[?type=='Microsoft.KeyVault/vaults'].{name:name,rg:resourceGroup}")"; then
+    while IFS=$'\t' read -r -u 3 name rg; do
+      json="$(try "entra-kv-policy:$name" az keyvault show -n "$name" -g "$rg" --subscription "$SUB" -o json \
+        --query '{rbac:properties.enableRbacAuthorization,oids:properties.accessPolicies[].objectId}')" || continue
+      jq -c --arg v "$name" 'select(.rbac != true) | (.oids // [])[] | {oid:., via:("kv-policy:" + $v)}' \
+        <<<"$json" >>"$refs"
+    done 3< <(jq -r '.[] | [.name, .rg] | @tsv' <<<"$vaults")
+  fi
+
+  # oid -> short "why it is in scope" string, capped so notes stay readable.
+  jq -s 'group_by(.oid) | map({key:.[0].oid, value:(map(.via) | unique
+    | (.[:5] | join("; ")) + (if length > 5 then " (+\(length - 5) more)" else "" end))}) | from_entries' \
+    "$refs" >"$via"
+  n="$(jq length "$via")"
+  log "entra: $n principal ids referenced by this subscription"
+  [[ "$n" -gt 0 ]] || return 0
+
+  # Resolve in batches of 1000 (getByIds limit). Users and groups from access
+  # policies are dropped by the type filter; deleted principals do not resolve.
+  local sp_q="{id:id,appId:appId,name:displayName,owner:appOwnerOrganizationId,type:servicePrincipalType,$ENTRA_CREDS}"
+  for ((i = 0; i < n; i += 1000)); do
+    jq --argjson i "$i" '{ids:(keys | .[$i:$i + 1000]), types:["servicePrincipal"]}' "$via" >"$body"
+    if json="$(try "entra-getbyids:$i" az rest --method post \
+      --url https://graph.microsoft.com/v1.0/directoryObjects/getByIds \
+      --headers Content-Type=application/json --body "@$body" -o json --query "value[].$sp_q")"; then
+      jq -c '.[]' <<<"$json" >>"$sps"
+    else
+      # Fallback, one call per id. Non-SP ids fail by design, so not logged per id.
+      while read -r oid; do
+        az ad sp show --id "$oid" -o json --query "$sp_q" 2>/dev/null >>"$sps" || true
+      done < <(jq -r '.ids[]' "$body")
+    fi
+  done
+
+  # Managed identity credentials are rotated by Azure; nothing to do there.
+  jq -s --slurpfile v "$via" --arg t "$TENANT_ID" '
+    unique_by(.id) | map(select(.type != "ManagedIdentity")
+      | .extra = (" via=" + ($v[0][.id] // "?")
+          + (if .owner != $t then " appOwnerTenant=" + (.owner // "unknown")
+               + " (app registration is in another tenant; only SP-level credentials are ours)"
+             else "" end)))' "$sps" >"$resolved"
+  log "entra: $(jq -s 'unique_by(.id) | length' "$sps") service principals resolved," \
+    "$(jq length "$resolved") after excluding managed identities"
+  jq -c --arg kind entra-sp "$ENTRA_ROWS" "$resolved" >>"$ROWS"
+
+  # Secrets usually live on the app registration, which exists only in the owning tenant.
+  while IFS=$'\t' read -r -u 3 appid extra; do
+    json="$(try "entra-app:$appid" az ad app show --id "$appid" -o json \
+      --query "{id:id,appId:appId,name:displayName,$ENTRA_CREDS}")" || continue
+    jq -c --arg x "$extra" '.extra = $x | [.]' <<<"$json" | jq -c --arg kind entra-app "$ENTRA_ROWS" >>"$ROWS"
+  done 3< <(jq -r --arg t "$TENANT_ID" '.[] | select(.owner == $t) | [.appId, .extra] | @tsv' "$resolved")
+}
+
+# Opt-in (--only entra-all): every app registration in the tenant, plus SPs
+# owned by this tenant. Slow on large tenants; does not depend on SUBSCRIPTION_ID.
+collect_entra_all() {
+  local fields="{id:id,appId:appId,name:displayName,$ENTRA_CREDS}" apps sps
+  if apps="$(try entra-apps az ad app list --all --query "[].$fields" -o json)"; then
+    jq --arg kind entra-app "$ENTRA_ROWS" -c <<<"$apps" >>"$ROWS"
   fi
   # Only SPs owned by this tenant; first-party Microsoft SPs are not ours to rotate.
   if sps="$(try entra-sps az ad sp list --all \
-    --query "[?appOwnerOrganizationId=='$TENANT_ID'].${q#\[\].}" -o json)"; then
-    jq --arg kind entra-sp "$creds_filter" -c <<<"$sps" >>"$ROWS"
+    --query "[?appOwnerOrganizationId=='$TENANT_ID'].$fields" -o json)"; then
+    jq --arg kind entra-sp "$ENTRA_ROWS" -c <<<"$sps" >>"$ROWS"
   fi
 }
 
@@ -455,10 +531,14 @@ collect_activity() {
      notes:("by " + (.caller // "")), resource_id:.rid}' <<<"$json"
 }
 
-for c in entra storage acr keyvault cosmos sas postgres other databricks eck activity; do
+for c in entra entra-all storage acr keyvault cosmos sas postgres other databricks eck activity; do
+  # entra-all walks the whole tenant; run it only when named explicitly.
+  if [[ "$c" == entra-all && ",$ONLY," != *",entra-all,"* ]]; then
+    continue
+  fi
   if wanted "$c"; then
     log "collecting $c"
-    "collect_$c" || err "$c" "collector failed unexpectedly"
+    "collect_${c//-/_}" || err "$c" "collector failed unexpectedly"
   fi
 done
 
