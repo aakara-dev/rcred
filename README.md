@@ -1,182 +1,231 @@
-# cred
+# rcred
 
-Fuzzy, clipboard-first CLI credential manager for macOS, built on
-[gopass](https://github.com/gopasspw/gopass) (age encryption) + [fzf](https://github.com/junegunn/fzf).
+A keyboard-driven **local credential manager** for the terminal: passwords,
+API tokens, Azure, Databricks, databases, SSH keys and files in one encrypted
+vault. One Rust binary, a k9s-style TUI plus a CLI for scripts. No account and
+no server.
 
-- Secrets are encrypted with [age](https://age-encryption.org). The store is a git repo of `.age` files.
-- Synced through a **bare git repo** in iCloud Drive (or OneDrive, or a USB stick).
-- `cred` → type part of a name/alias → Enter → password is on the clipboard for 45 s. Nothing is printed.
+```text
+                     │ All (5)                                        │ ◆ azure/uat/sp-dbx-deployer
+ All               5 │▌◆ azure/uat/sp-dbx-deployer                12d │
+ Web               1 │ ◈ dbx/dev/ws-ingest/pat              ! expired │  kind            Azure SP
+ Azure SP          1 │ ◈ dbx/prod/ws-core/pat               !     80d │  client_id       1111-2222
+ Databricks        2 │ ▣ onprem/prod/pg-dwh01                         │  client_secret   ••••••••••••
+ Databases         1 │ ◍ web/jira                           !         │  tenant_id       3333-4444
+ Expiring          2 │                                                │  expires         2027-01-01  12d
+ Needs attention   3 │                                                │  tags            uat, cicd
+ rcred  All                            copied client_secret · clears in 41s
+```
 
 ## Install
 
-```bash
-./install.sh                                   # iCloud remote (default)
-CRED_REMOTE="$HOME/Library/CloudStorage/OneDrive-<Corp>/cred-store.git" ./install.sh
+```sh
+brew install aakara-dev/tap/rcred      # Apple Silicon Mac, or Linux (ARM, x86_64)
+rcred --version                        # expected: rcred 0.1.0
 ```
 
-Then add to `~/.zshrc`:
+From source: `cargo install --locked --git https://github.com/aakara-dev/rcred`
+(Rust 1.89+). `git` must be installed; the vault keeps its history in it.
 
-```zsh
-source ~/work/cred-manager/zsh/cred.zsh        # completion + Ctrl-X Ctrl-P picker
+## Set up
+
+```sh
+rcred init        # choose a master password, optionally create a recovery key
+rcred doctor      # checks the vault, keychain, recovery key and sync
+rcred             # open the TUI
 ```
 
-`install.sh` is idempotent. It installs `gopass fzf age` via brew, creates the age store (asks for a
-passphrase) or clones it if the remote already has data, applies the gopass config, sets `origin`,
-and links `cred` into `~/.local/bin`.
+You choose the master password once. The unlock key then lives in the macOS
+Keychain (Secret Service on Linux), so **commands and the TUI do not ask for
+it**. You need the password again on a new machine, after `rcred lock`, or if
+the keychain entry is gone.
 
-## Daily use
+After a `brew upgrade`, macOS may ask whether rcred may use its Keychain entry,
+because the program changed. Choose *Always Allow*.
 
-| Command | What it does |
+## The TUI
+
+| Key | Does |
 |---|---|
-| `cred` / `cred sp dbx uat` | Fuzzy picker (query optional; a single match is picked automatically) |
-| &nbsp;&nbsp;`Enter` | copy password |
-| &nbsp;&nbsp;`Ctrl-U` | copy username |
-| &nbsp;&nbsp;`Ctrl-F` | choose a field (client_id, tenant_id, …) and copy it |
-| &nbsp;&nbsp;`Ctrl-O` | open `url` in the browser |
-| &nbsp;&nbsp;`Ctrl-/` | toggle metadata preview (password is never shown) |
-| `cred get <path> [field]` | copy without the picker (for scripts/aliases) |
-| `cred ls <query>` | print matching paths |
-| `cred add [sp\|storage\|db\|pat\|web\|svc]` | create from a template; empty secret = generate 32 chars |
-| `cred edit / mv / rm` | gopass passthroughs + reindex |
-| `cred run <path> -- <cmd>` | run a command with the secret as env vars (see below) |
-| `cred expiring [days]` | rotation due within N days (default 30) |
-| `cred audit` | weak/duplicate passwords + entries missing `expires:` |
-| `cred sync` | pull --rebase + push; re-encrypts if recipients changed |
-| `cred remote [path]` | show or switch remote (iCloud → OneDrive) |
-| `cred lock` | clear clipboard, lock the age agent |
-| `cred import file.csv` | one-time migration from plaintext |
-| `cred file-put <file> <path>` / `file-get <path> <dest>` | store / restore any file (kubeconfig, .pem, .pfx, keytab) |
-| `cred ssh-import <key> <path>` / `ssh-load <path> [ttl]` | store an SSH key pair / load it into ssh-agent |
+| `y` / `Y` | copy the secret / the username |
+| `f` | copy any field, or an old value |
+| `s` | show the secret for 15 seconds |
+| `enter` | details; `j`/`k` pick a field, then `y` or `s` |
+| `n` `e` `R` | new, edit, rotate the secret |
+| `D` / `u` | delete (asks first) / undo the last change |
+| `o` | open the URL |
+| `x` / `L` | write a stored file to disk / load an SSH key into ssh-agent |
+| `/` · `ctrl+k` | filter this list · search everything |
+| `tab` | next category |
+| `p` | preview pane (110+ columns) |
+| `S` / `ctrl+r` | sync / reload |
+| `space` · `:` | menu · commands (`:azure-sp`, `:expiring`, `:health`, `:new web`, `:theme nord`) |
+| `ctrl+l` | lock |
+| `?` | all keys |
 
-Search matches the path **and** `aliases`, `username`, `subscription`, `env`, `tags`,
-`description` — so `cred deployer` finds `sp-dbx-deployer` even if you forgot the path, and old
-names can live in `aliases`.
+In a form: `tab` next field, `ctrl+g` generate, `ctrl+r` show, `ctrl+n` add a
+field (end its name with `*` to keep it secret), `ctrl+s` save.
 
-## Naming convention
+The TUI locks after 10 minutes without a key press; any key opens it again.
 
+## The CLI
+
+```sh
+rcred add web/jira -f username=ada -f url=https://jira.example.com   # asks for the password
+rcred add dbx/dev/pat -k databricks --generate --expires 90d
+echo "$TOKEN" | rcred add api/github -k api --stdin
+rcred list dbx                      # fuzzy search; --json for scripts
+rcred show azure/dev/deployer       # secrets masked
+rcred get azure/dev/deployer        # copies the main secret
+rcred get azure/dev/deployer tenant_id
+rcred get api/github --stdout       # prints it: the only way to see one in the CLI
+rcred rotate dbx/dev/pat --expires 90d
+rcred edit dbx/dev/pat --tags etl   # with no flags, opens the form
+rcred undo
+rcred expiring; rcred audit         # due, expired, weak, reused, undated
+rcred gen 24
 ```
-<platform>/<env>/<scope>/<resource>/<kind>
 
-azure/prod/sub-data-platform/sa-rawlake01/access-key
-azure/uat/sub-analytics/sp-dbx-deployer/client-secret
-aws/dev/dbx-ws-ingest/pat
-onprem/prod/oracle-fin01/svc_etl
-web/jira/aakara
+Secrets are never accepted as arguments, because those end up in shell history.
+Items can be named by path or by alias.
+
+Kinds (`-k`): `web`, `api`, `azure-sp`, `azure-storage`, `databricks`,
+`database`, `service`, `ssh`, `file`, `note`, `custom`.
+
+### Run a command with secrets
+
+```sh
+rcred run azure/dev/deployer -- terraform plan       # ARM_CLIENT_ID, ARM_CLIENT_SECRET, ...
+rcred run dbx/dev/pat onprem/pg -- ./load.sh         # several at once
+rcred edit api/github --env token=GITHUB_TOKEN       # choose the variable
 ```
 
-Paths are **not encrypted** (they are file names in git). Don't put secrets or anything sensitive
-in a path.
+`rcred show PATH` lists the variables. Databases with `engine=postgres` or
+`mysql` use the names those tools expect (`PGPASSWORD`, `MYSQL_PWD`, ...).
 
-## Secret format
+A value of the form `keyvault://VAULT/SECRET` is a pointer: it is fetched with
+`az` when used, so the secret itself stays in Key Vault.
 
-Line 1 is the secret; the rest is `key: value` metadata:
+### Files and SSH keys
+
+```sh
+rcred file put ~/.kube/config-dev k8s/dev
+rcred file get k8s/dev ~/.kube/config-dev            # mode 600, never overwrites
+rcred ssh import ~/.ssh/id_ed25519 ssh/work
+rcred ssh load ssh/work --ttl 8h                     # never written to disk
+```
+
+### Import a CSV
+
+`path` and `password` columns are required; `kind`, `tags`, `aliases`,
+`expires` and `notes` are optional, and other columns become fields.
+
+```sh
+rcred import csv secrets.csv && rm secrets.csv
+```
+
+If any row is wrong, nothing is imported and every problem is listed.
+
+## Sync between machines
+
+```sh
+rcred remote "$HOME/Library/Mobile Documents/com~apple~CloudDocs/rcred.git"   # or a git URL
+rcred sync
+```
+
+On the other machine, copy `~/.local/share/rcred/identity.age` over (USB or
+`scp`, not the synced folder), then:
+
+```sh
+rcred init --from "$HOME/Library/Mobile Documents/com~apple~CloudDocs/rcred.git" --identity identity.age
+```
+
+Changes to different credentials merge by themselves. If both machines changed
+the same one, the newer stays and the older is kept beside it as
+`PATH (conflict ...)`.
+
+## Recovery key
+
+Without the password or a recovery key, a lost keychain entry means a lost
+vault. Nobody can reset it.
+
+```sh
+rcred recovery new /Volumes/USB/rcred-recovery.txt
+rcred recovery check /Volumes/USB/rcred-recovery.txt     # expected: opens N of N items
+```
+
+Items are ordinary [age](https://age-encryption.org) files, so the key works
+without rcred (age 1.3 or newer):
+
+```sh
+age -d -i rcred-recovery.txt ~/.local/share/rcred/vault/items/ID.age
+```
+
+## Settings
+
+`~/.config/rcred/config.yml`; every line is optional:
 
 ```yaml
-<client secret>
-username: sp-dbx-deployer
-client_id: 1111-...
-tenant_id: 2222-...
-subscription: sub-analytics
-aliases: deployer, dbx-cicd, old: sp-dbx-ci
-expires: 2027-03-31
-url: https://portal.azure.com
-ARM_CLIENT_ID: 1111-...
-ARM_TENANT_ID: 2222-...
-env_password: ARM_CLIENT_SECRET
+theme: tokyonight        # catppuccin, gruvbox, nord
+clipboard_seconds: 45    # 0 never clears
+reveal_seconds: 15
+lock_minutes: 10         # 0 never locks
+expiry_days: 30
+keychain: true           # or use: rcred keychain on|off
 ```
 
-### `cred run`
+## Security
 
-Every `ALL_CAPS` key becomes an env var for the child process only; `env_password` names the var
-that receives line 1. Values of the form `keyvault://<vault>/<secret>` are fetched live with
-`az keyvault secret show`, so for secrets that must stay in Key Vault you store a pointer, not a copy.
+**Stored** in `~/.local/share/rcred`, readable only by you:
 
-```bash
-cred run azure/uat/sub-analytics/sp-dbx-deployer/client-secret -- terraform plan
-cred run onprem/prod/pg-dwh01/svc_etl -- psql
-```
-
-## SSH keys and other files
-
-```bash
-cred ssh-import ~/.ssh/id_ed25519_work ssh/work/id_ed25519   # stores key + .pub
-cred ssh-load ssh/work/id_ed25519 8h                        # into ssh-agent, never written to disk
-cred file-get ssh/work/id_ed25519 ~/.ssh/id_ed25519_work     # restore on a new Mac (mode 600)
-cred file-put ~/.kube/config-aks-prod k8s/prod/aks-01/kubeconfig
-```
-
-File secrets can't be copied to the clipboard and are hidden in the picker preview. The source file
-is left in place: delete it (`rm -P`) once you rely on `ssh-load`.
-
-## Import existing lists
-
-CSV with a header row; `path` and `password` are required, every other column becomes metadata:
-
-```csv
-path,password,username,aliases,expires,url
-azure/dev/sub-x/sa-foo/access-key,<REDACTED>,safoo,"foo lake",2027-01-01,
-```
-
-```bash
-cred import secrets.csv && rm -P secrets.csv
-```
-
-## Recovery key (do this on day one)
-
-Your age identity (`~/.config/gopass/age/identities`) is protected by your passphrase. Lose the
-laptop or forget the passphrase and the store is unreadable. Add a second, offline recipient:
-
-```bash
-age-keygen -o /Volumes/<USB>/cred-recovery.txt
-cred recovery-add "$(age-keygen -y /Volumes/<USB>/cred-recovery.txt)"
-cred recovery-check /Volumes/<USB>/cred-recovery.txt   # must report "fails on 0"
-```
-
-Also copy `~/.config/gopass/age/identities` to the USB. Print the recovery key on paper as a
-second copy. **Never** put either file in iCloud/OneDrive next to the store.
-
-The recovery key needs nothing but the `age` binary:
-`age -d -i cred-recovery.txt <store>/azure/.../client-secret.age`.
-
-## New Mac
-
-```bash
-brew install gopass fzf age
-mkdir -p ~/.config/gopass/age
-cp /Volumes/<USB>/identities ~/.config/gopass/age/identities
-git clone <this repo> ~/work/cred-manager && ~/work/cred-manager/install.sh   # clones the store
-```
-
-## Switch iCloud → OneDrive
-
-```bash
-cred remote "$HOME/Library/CloudStorage/OneDrive-<Corp>/cred-store.git"
-```
-
-Creates the bare repo if needed, repoints `origin`, pushes full history. Run the same command on
-every other Mac. The old iCloud copy can be deleted afterwards.
-
-## Hardening checklist
-
-- [ ] Recovery key created, `recovery-check` passes, USB + paper stored separately.
-- [ ] Finder → right-click `cred-store.git` → **Keep Downloaded** (stops iCloud evicting files).
-- [ ] Clipboard manager (Raycast, Maccy, Paste…) set to ignore concealed items / the terminal, or
-      copied secrets end up in its history despite the 45 s clear.
-- [ ] Strong passphrase on the age identity. `age.agent-enabled` caches it per session; `cred lock`
-      when stepping away.
-- [ ] `expires:` on every rotating secret; check `cred expiring` weekly.
-- [ ] **Check your company's policy.** Prod service principals and shared service accounts often
-      must live in Key Vault / CyberArk. Store `keyvault://` pointers for those. OneDrive for
-      Business is usually a better home for work data than personal iCloud.
-
-## Security model
-
-| Threat | Mitigation |
+| | |
 |---|---|
-| Cloud provider / stolen sync folder | Only age ciphertext + path names leave the Mac |
-| Shoulder surfing, terminal scrollback, shell history | Values are never printed; `show.safecontent=true` |
-| Clipboard lingering | Cleared after 45 s; `cred lock` clears immediately |
-| Secrets in env files / `.bashrc` | `cred run` scopes env vars to one process |
-| Laptop loss / forgotten passphrase | Offline age recovery recipient |
-| Bad edit / accidental delete | Git history: `gopass history <path>`, `gopass show -r <rev> <path>` |
-| Two Macs editing at once | `cred sync` rebases; index conflicts auto-resolve, real ones abort for review |
+| `vault/items/*.age` | one encrypted file per credential, with a random name |
+| `vault/recipients` | public keys that can read the vault |
+| `identity.age` | your private key, encrypted with the master password; never synced |
+
+Names, tags and notes are encrypted too. A synced folder shows only how many
+credentials there are, their rough size, and when they change.
+
+**Protected against:** a leaked sync folder, secrets in shell history,
+process lists and scrollback, a forgotten clipboard, and someone adding their
+own key to the synced vault (rcred stops and asks).
+
+**Not protected against:**
+
+- Programs running as you. While you are logged in, they may be able to get the
+  unlock key or read the clipboard. `rcred keychain off` narrows this, at the
+  cost of typing the password for every command.
+- Someone with write access to the remote replacing or adding items. They
+  cannot read yours, but encryption does not prove who wrote one.
+- Deleted and rotated secrets stay, encrypted, in the vault's git history.
+  Revoke a leaked credential at its source.
+- Clipboard managers that ignore the standard "do not record" mark, and
+  Universal Clipboard, which may copy to your other Apple devices.
+
+## If something is wrong
+
+| Message | Do |
+|---|---|
+| `the vault is locked and there is no terminal` | run `rcred list` in a terminal once |
+| `list of keys was changed outside this machine` | if you added that key, run the `accept` command shown; if not, stop syncing and check who can write to the remote |
+| `unreadable item(s)` | `rcred doctor` names them; they were damaged, or added with another key |
+| `no clipboard` (SSH, headless) | `rcred get PATH --stdout` |
+
+## Also in this repo
+
+`export-credential-inventory.sh` is a separate read-only script that lists
+credential metadata for an Azure subscription, for planning a rotation.
+
+rcred replaces `cred`, the gopass-based script that used to live here; it is in
+the git history before v0.1.0.
+
+## Development
+
+```sh
+cargo test          # throwaway home, fake keychain and clipboard
+cargo clippy --all-targets -- -D warnings
+git tag v0.1.0 && git push origin v0.1.0    # CI drafts the release and builds Linux
+scripts/release-mac.sh v0.1.0               # adds the Mac build
+scripts/update-tap.sh v0.1.0                # updates the Homebrew formula
+```

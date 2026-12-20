@@ -1,9 +1,0 @@
-# API token / PAT (Databricks, GitLab, GitHub, Jira). Line 1 of the secret = token.
-username: 
-url: 
-env: 
-scopes: 
-aliases: 
-expires: 
-DATABRICKS_HOST: 
-env_password: DATABRICKS_TOKEN

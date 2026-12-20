@@ -1,0 +1,43 @@
+[package]
+name = "rcred"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Keyboard-driven local credential manager (TUI and CLI)"
+license = "MIT"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[dependencies]
+# Post-quantum hybrid keys only; the "legacy" X25519 API is deprecated upstream.
+age = { version = "0.13.0", default-features = false }
+anyhow = "1.0.105"
+arboard = { version = "3.7.0", default-features = false, features = ["wayland-data-control"] }
+base64 = "0.23.1"
+clap = { version = "4.6.10", features = ["derive"] }
+clap_complete = "4.6.12"
+csv = "1.4.0"
+dirs = "7.0.0"
+getrandom = "0.4.4"
+keyring = "4.2.0"
+libc = "0.2.192"
+open = "5.4.5"
+ratatui = "0.30.2"
+rpassword = "7.5.5"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+serde_yaml_ng = "0.10.0"
+sha2 = "0.11.3"
+zeroize = "1.9.2"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+# scrypt and ML-KEM are unusably slow unoptimised; this keeps tests quick.
+[profile.dev.package."*"]
+opt-level = 2
