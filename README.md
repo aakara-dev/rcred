@@ -57,9 +57,10 @@ because the program changed. Choose *Always Allow*.
 | `x` / `L` | write a stored file to disk / load an SSH key into ssh-agent |
 | `/` · `ctrl+k` | filter this list · search everything |
 | `tab` | next category |
+| `P` | switch project, like k9s namespaces; remembered between runs |
 | `p` | preview pane (110+ columns) |
 | `S` / `ctrl+r` | sync / reload |
-| `space` · `:` | menu · commands (`:azure-sp`, `:expiring`, `:health`, `:new web`, `:theme nord`) |
+| `space` · `:` | menu · commands (`:azure-sp`, `:expiring`, `:health`, `:new web`, `:project ingest`, `:theme nord`) |
 | `ctrl+l` | lock |
 | `?` | all keys |
 
@@ -89,8 +90,38 @@ rcred gen 24
 Secrets are never accepted as arguments, because those end up in shell history.
 Items can be named by path or by alias.
 
-Kinds (`-k`): `web`, `api`, `azure-sp`, `azure-storage`, `databricks`,
-`database`, `service`, `ssh`, `file`, `note`, `custom`.
+### Projects
+
+A path reads as `project/env/name`: `ingest/dev/sp-deployer` is the
+`sp-deployer` credential of project `ingest` in `dev`. The env is optional
+(`ingest/sp-deployer`). The TUI form asks for the three parts separately,
+and `P` shows one project at a time; new items start in it.
+
+```sh
+rcred add ingest/dev/sp-deployer -k azure-sp -f client_id=1111-2222 --expires 365d
+rcred list --project ingest          # or -p ingest; --json adds project, env, name
+```
+
+Subscriptions and Databricks workspaces are fields of a credential
+(`subscription_id`, `host`), not part of the path: one project has several.
+With one Azure tenant, set `tenant_id` in the settings and new service
+principals get it filled in.
+
+Kinds (`-k`) and their fields:
+
+| Kind | Fields |
+|---|---|
+| `azure-sp` | client_id, client_secret, tenant_id, subscription_id |
+| `databricks` | sp_id, pat, host |
+| `azure-storage` | account, access_key, subscription_id, resource_group |
+| `web` | username, password, url |
+| `api` | username, token, url, scopes |
+| `database` | engine, host, port, database, username, password |
+| `service` | username, password, domain, used_by, url |
+| `ssh`, `file`, `note`, `custom` | key, file, note, or username + secret |
+
+Every kind also has expires, tags, aliases and notes. `ctrl+n` in the form
+adds any other field.
 
 ### Run a command with secrets
 
@@ -172,6 +203,8 @@ reveal_seconds: 15
 lock_minutes: 10         # 0 never locks
 expiry_days: 30
 keychain: true           # or use: rcred keychain on|off
+project: ""              # the project the TUI shows; set with P
+tenant_id: ""            # filled into new azure-sp items
 ```
 
 ## Security

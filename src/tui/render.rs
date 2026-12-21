@@ -399,15 +399,19 @@ impl App {
     }
 
     fn render_bar(&self, f: &mut Frame, area: Rect) {
-        let mut left = vec![
-            Span::styled(
-                " rcred ",
-                fg(pal().bar_bg)
-                    .bg(pal().accent)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            muted(format!(" {}", self.scope.label())),
-        ];
+        let mut left = vec![Span::styled(
+            " rcred ",
+            fg(pal().bar_bg)
+                .bg(pal().accent)
+                .add_modifier(Modifier::BOLD),
+        )];
+        if !self.cfg.project.is_empty() {
+            left.push(Span::styled(
+                format!(" {} ", self.cfg.project),
+                fg(pal().accent2).add_modifier(Modifier::BOLD),
+            ));
+        }
+        left.push(muted(format!(" {}", self.scope.label())));
         if let (Some(_), Some(i)) = (&self.detail, self.selected()) {
             left.push(muted(format!(" › {}", i.path)));
         }
@@ -531,7 +535,7 @@ impl App {
                     f,
                     area,
                     "command",
-                    "web api databricks database … · expiring health new sync undo theme lock q",
+                    "web api databricks database … · project expiring health new sync undo theme lock q",
                     vec![Line::from(l)],
                 );
             }
@@ -718,6 +722,7 @@ const HELP: &[(&str, &str)] = &[
     ("ctrl+k", "search everything"),
     ("tab / shift+tab", "next / previous category"),
     ("j k  gg G  ctrl+d/u", "move"),
+    ("P", "switch project (k9s-style; remembered)"),
     ("p", "preview pane (110+ columns)"),
     ("S / ctrl+r", "sync / reload"),
     ("space  :", "menu · command line"),

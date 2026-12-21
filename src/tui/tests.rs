@@ -234,7 +234,11 @@ fn new_item_form() {
     let mut a = app();
     press(&mut a, ":new web");
     code(&mut a, KeyCode::Enter);
-    press(&mut a, "web/new");
+    // project, env (left empty), name
+    press(&mut a, "web");
+    code(&mut a, KeyCode::Tab);
+    code(&mut a, KeyCode::Tab);
+    press(&mut a, "new");
     code(&mut a, KeyCode::Tab);
     press(&mut a, "ada");
     ctrl(&mut a, 's');
@@ -262,6 +266,8 @@ fn new_item_form() {
 fn edit_keeps_the_secret_unless_replaced() {
     let mut a = app();
     press(&mut a, "e");
+    code(&mut a, KeyCode::Tab);
+    code(&mut a, KeyCode::Tab);
     press(&mut a, "2");
     let (i, new) = save(&mut a);
     assert!(!new);
@@ -271,8 +277,9 @@ fn edit_keeps_the_secret_unless_replaced() {
 
     let mut a = app();
     press(&mut a, "e");
-    code(&mut a, KeyCode::Tab);
-    code(&mut a, KeyCode::Tab);
+    for _ in 0..4 {
+        code(&mut a, KeyCode::Tab);
+    }
     ctrl(&mut a, 'g');
     let (i, _) = save(&mut a);
     assert_eq!(i.value("client_secret").unwrap().len(), 32);
@@ -345,7 +352,7 @@ fn scopes_filter_search_and_commands() {
     assert_eq!(a.visible().len(), 1);
     code(&mut a, KeyCode::Enter);
     press(&mut a, "y");
-    assert!(matches!(&a.take_effects()[..], [Effect::Copy { what, .. }] if what == "token"));
+    assert!(matches!(&a.take_effects()[..], [Effect::Copy { what, .. }] if what == "pat"));
     code(&mut a, KeyCode::Esc);
     assert_eq!(a.visible().len(), 4);
     press(&mut a, ":health");
@@ -415,7 +422,10 @@ fn files_are_picked_by_path() {
     let mut a = app();
     press(&mut a, ":new file");
     code(&mut a, KeyCode::Enter);
-    press(&mut a, "k8s/dev");
+    press(&mut a, "k8s");
+    code(&mut a, KeyCode::Tab);
+    code(&mut a, KeyCode::Tab);
+    press(&mut a, "dev");
     code(&mut a, KeyCode::Tab);
     press(&mut a, "/tmp/x");
     ctrl(&mut a, 's');
@@ -459,4 +469,80 @@ fn copying_a_revealed_secret_is_confirmed() {
         s.contains("copied client_secret") && s.contains("hides in"),
         "{s}"
     );
+}
+
+fn picked(a: &mut App) -> Vec<String> {
+    match &a.popup {
+        Some(Popup::Pick { rows, .. }) => rows.iter().map(|r| r.label.clone()).collect(),
+        _ => panic!("no picker"),
+    }
+}
+
+#[test]
+fn projects_scope_the_list_and_are_remembered() {
+    let mut a = app();
+    press(&mut a, "P");
+    assert_eq!(
+        picked(&mut a),
+        ["all projects", "azure", "dbx", "web", "zz"]
+    );
+    // Down to "dbx".
+    press(&mut a, "jj");
+    code(&mut a, KeyCode::Enter);
+    assert_eq!(a.cfg.project, "dbx");
+    assert!(a.take_effects().contains(&Effect::SaveConfig));
+    assert_eq!(a.visible().len(), 1);
+    let s = screen(&mut a);
+    assert!(
+        s.contains(" dbx ") && !s.contains("azure/uat/deployer"),
+        "{s}"
+    );
+    // Sidebar counts follow the project.
+    assert!(a.scopes().iter().all(|(_, n)| *n <= 1));
+
+    press(&mut a, ":project azure");
+    code(&mut a, KeyCode::Enter);
+    assert_eq!(a.visible()[0].path, "azure/uat/deployer");
+    press(&mut a, ":project nope");
+    code(&mut a, KeyCode::Enter);
+    assert_eq!(a.cfg.project, "azure");
+    press(&mut a, ":project all");
+    code(&mut a, KeyCode::Enter);
+    assert_eq!(a.visible().len(), 4);
+}
+
+#[test]
+fn new_items_start_in_the_current_project() {
+    let cfg = Config {
+        project: "azure".into(),
+        tenant_id: "tenant-x".into(),
+        ..Config::default()
+    };
+    let mut a = App::new(cfg, Instant::now());
+    a.set_items(app().items.clone(), 0);
+    press(&mut a, ":new azure-sp");
+    code(&mut a, KeyCode::Enter);
+    // The only env in "azure" is filled in, so typing goes to the name.
+    press(&mut a, "sp-new");
+    code(&mut a, KeyCode::Tab);
+    press(&mut a, "cid");
+    code(&mut a, KeyCode::Tab);
+    a.paste("s3cret");
+    let (i, _) = save(&mut a);
+    assert_eq!(i.path, "azure/uat/sp-new");
+    assert_eq!(i.value("tenant_id"), Some("tenant-x"));
+    assert_eq!(i.value("client_id"), Some("cid"));
+}
+
+#[test]
+fn saving_into_another_project_follows_it() {
+    let mut a = app();
+    press(&mut a, ":project web");
+    code(&mut a, KeyCode::Enter);
+    let mut items = a.items.clone();
+    items.push(item("9", "web", "ops/prod/vpn"));
+    a.set_items(items, 0);
+    a.saved(Ok("ops/prod/vpn".into()));
+    assert_eq!(a.cfg.project, "ops");
+    assert_eq!(a.selected().unwrap().path, "ops/prod/vpn");
 }

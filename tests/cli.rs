@@ -468,3 +468,30 @@ fn sync_merges_without_a_git_identity() {
     assert!(b.ok(&["sync"]).contains("changed on both machines"));
     assert_eq!(b.ok(&["ls"]).lines().count(), 2);
 }
+
+#[test]
+fn projects_and_the_default_tenant() {
+    let h = Home::new();
+    h.config("tenant_id: tenant-x\n");
+    h.ok_in(&["add", "ingest/dev/sp", "-k", "azure-sp", "--stdin"], "s1");
+    h.ok_in(
+        &["add", "core/prod/pat", "-k", "databricks", "--stdin"],
+        "s2",
+    );
+    assert_eq!(
+        h.ok(&["get", "ingest/dev/sp", "tenant_id", "--stdout"]),
+        "tenant-x"
+    );
+    assert_eq!(h.ok(&["get", "core/prod/pat", "--stdout"]), "s2");
+    let out = h.ok(&["list", "--project", "ingest"]);
+    assert!(
+        out.contains("ingest/dev/sp") && !out.contains("core/"),
+        "{out}"
+    );
+    let json: serde_json::Value =
+        serde_json::from_str(&h.ok(&["list", "-p", "core", "--json"])).unwrap();
+    assert_eq!(json[0]["project"], "core");
+    assert_eq!(json[0]["env"], "prod");
+    assert_eq!(json[0]["name"], "pat");
+    assert_eq!(json[0]["secret_fields"][0], "pat");
+}

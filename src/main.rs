@@ -59,6 +59,9 @@ enum Cmd {
     #[command(visible_alias = "ls")]
     List {
         query: Vec<String>,
+        /// Only this project (the first part of the path)
+        #[arg(short, long)]
+        project: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -284,7 +287,11 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Cmd::Mv { from, to } => commands::mv(&from, &to),
         Cmd::Rm { path, yes } => commands::rm(&path, yes),
         Cmd::Undo => commands::undo(),
-        Cmd::List { query, json } => commands::list(&query.join(" "), json),
+        Cmd::List {
+            query,
+            project,
+            json,
+        } => commands::list(&query.join(" "), project.as_deref(), json),
         Cmd::Show { path, json } => commands::show(&path, json),
         Cmd::Get {
             path,

@@ -164,9 +164,55 @@ pub fn check_path(path: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Reads a path as project/env/name. The first part is the project and the
+/// last the name; anything between is the env. A one-part path is only a name.
+pub fn split_path(path: &str) -> (String, String, String) {
+    let parts: Vec<&str> = path.split('/').collect();
+    match parts.as_slice() {
+        [] => Default::default(),
+        [name] => (String::new(), String::new(), (*name).into()),
+        [project, mid @ .., name] => ((*project).into(), mid.join("/"), (*name).into()),
+    }
+}
+
+/// The inverse of `split_path`; empty parts are left out.
+pub fn join_path(project: &str, env: &str, name: &str) -> String {
+    [project, env, name]
+        .iter()
+        .map(|p| p.trim().trim_matches('/'))
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// The project an item belongs to; empty for a one-part path.
+pub fn project_of(path: &str) -> &str {
+    match path.split_once('/') {
+        Some((p, _)) => p,
+        None => "",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paths_split_into_project_env_name() {
+        let s = |p| split_path(p);
+        let t = |a: &str, b: &str, c: &str| (a.to_owned(), b.to_owned(), c.to_owned());
+        assert_eq!(s("jira"), t("", "", "jira"));
+        assert_eq!(s("ingest/sp"), t("ingest", "", "sp"));
+        assert_eq!(s("ingest/dev/sp"), t("ingest", "dev", "sp"));
+        assert_eq!(s("ingest/dev/eu/sp"), t("ingest", "dev/eu", "sp"));
+        for p in ["jira", "ingest/sp", "ingest/dev/sp", "ingest/dev/eu/sp"] {
+            let (a, b, c) = s(p);
+            assert_eq!(join_path(&a, &b, &c), p);
+        }
+        assert_eq!(join_path(" ingest ", "", "sp/"), "ingest/sp");
+        assert_eq!(project_of("ingest/dev/sp"), "ingest");
+        assert_eq!(project_of("jira"), "");
+    }
 
     #[test]
     fn debug_never_shows_values() {

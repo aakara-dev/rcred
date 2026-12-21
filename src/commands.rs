@@ -646,6 +646,10 @@ pub fn add(a: AddArgs) -> Result<()> {
         bail!("{} already exists; use rcred edit or rotate", i.path);
     }
     apply_meta(&mut i, &a.meta)?;
+    let tenant = ctx.cfg.tenant_id.trim();
+    if !tenant.is_empty() && i.field("tenant_id").is_some() && i.value("tenant_id").is_none() {
+        i.set("tenant_id", Secret::new(tenant), false, 0);
+    }
     // Scripts pass everything as flags; people get asked for the rest.
     let asking = !a.stdin && !a.generate && std::io::stdin().is_terminal();
     if asking {
@@ -791,16 +795,21 @@ fn to_json(i: &Item) -> serde_json::Value {
         .filter(|f| f.secret && !f.value.is_empty())
         .map(|f| &f.name)
         .collect();
+    let (project, env, name) = vault::item::split_path(&i.path);
     serde_json::json!({
-        "path": i.path, "kind": i.kind, "fields": fields, "secret_fields": secrets,
+        "path": i.path, "project": project, "env": env, "name": name, "kind": i.kind, "fields": fields, "secret_fields": secrets,
         "tags": i.tags, "aliases": i.aliases, "expires": i.expires,
         "created": i.created, "updated": i.updated,
     })
 }
 
-pub fn list(query: &str, json: bool) -> Result<()> {
+pub fn list(query: &str, project: Option<&str>, json: bool) -> Result<()> {
     let ctx = open()?;
-    let items = search::rank(&ctx.vault.items, query);
+    let mut items = search::rank(&ctx.vault.items, query);
+    if let Some(p) = project {
+        let p = p.trim().trim_matches('/');
+        items.retain(|i| vault::item::project_of(&i.path) == p);
+    }
     if json {
         let v: Vec<_> = items.iter().map(|i| to_json(i)).collect();
         println!("{}", serde_json::to_string_pretty(&v)?);

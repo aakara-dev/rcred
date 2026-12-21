@@ -87,8 +87,12 @@ moving away, opening a popup or locking hides it at once. Lists and search never
 
 ## Features
 
+**Paths** read as `project/env/name`. The project is the first part; the TUI scopes to one project
+(`P`, remembered in config). Subscriptions and workspaces are fields, not path levels, because a project
+has several of each. The single Azure tenant is a config default (`tenant_id`) filled into new SPs.
+
 **Kinds** (form templates): web login, API token, Azure service principal, Azure storage key, Databricks
-PAT, database, app/service account, SSH key, file (kubeconfig, pem, pfx), secure note, custom.
+PAT (sp_id, pat, host), database, app/service account, SSH key, file (kubeconfig, pem, pfx), secure note, custom.
 
 **Kept from `cred`:** env injection (`run`), live `keyvault://vault/secret` pointers through `az`, expiry
 list, audit, git sync to iCloud/OneDrive/any remote, recovery key, CSV import, file and SSH storage, ssh-agent load.

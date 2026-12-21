@@ -86,7 +86,6 @@ pub const KINDS: &[Kind] = &[
             secret("client_secret", "ARM_CLIENT_SECRET"),
             env("tenant_id", "ARM_TENANT_ID"),
             env("subscription_id", "ARM_SUBSCRIPTION_ID"),
-            plain("url"),
         ],
     },
     Kind {
@@ -97,8 +96,8 @@ pub const KINDS: &[Kind] = &[
         fields: &[
             env("account", "AZURE_STORAGE_ACCOUNT"),
             secret("access_key", "AZURE_STORAGE_KEY"),
+            plain("subscription_id"),
             plain("resource_group"),
-            plain("subscription"),
         ],
     },
     Kind {
@@ -107,9 +106,11 @@ pub const KINDS: &[Kind] = &[
         icon: "◈",
         rotates: true,
         fields: &[
+            // No DATABRICKS_CLIENT_ID: next to a token the databricks CLI
+            // refuses to choose between two ways of signing in.
+            plain("sp_id"),
+            secret("pat", "DATABRICKS_TOKEN"),
             env("host", "DATABRICKS_HOST"),
-            secret("token", "DATABRICKS_TOKEN"),
-            plain("username"),
         ],
     },
     Kind {
