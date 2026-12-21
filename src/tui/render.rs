@@ -255,7 +255,7 @@ impl App {
             }
             return vec![Line::from(l)];
         }
-        if i.value("encoding") == Some("base64") && fl.name == "content" {
+        if i.value("encoding") == Some("base64") && fl.name.eq_ignore_ascii_case("content") {
             return vec![Line::from(muted("binary file · x writes it to disk"))];
         }
         fl.value
@@ -276,6 +276,13 @@ impl App {
             Line::raw(""),
         ];
         let label = |s: &str| muted(fit(s, 16));
+        if !i.name.is_empty() {
+            out.push(Line::from(vec![
+                Span::raw("  "),
+                label("name"),
+                Span::raw(one_line(&i.name)),
+            ]));
+        }
         out.push(Line::from(vec![
             Span::raw("  "),
             label("kind"),
@@ -320,14 +327,12 @@ impl App {
                 ),
             ]));
         }
-        for (name, v) in [("tags", &i.tags), ("aliases", &i.aliases)] {
-            if !v.is_empty() {
-                out.push(Line::from(vec![
-                    Span::raw("  "),
-                    label(name),
-                    Span::raw(one_line(&v.join(", "))),
-                ]));
-            }
+        if !i.aliases.is_empty() {
+            out.push(Line::from(vec![
+                Span::raw("  "),
+                label("aliases"),
+                Span::raw(one_line(&i.aliases.join(", "))),
+            ]));
         }
         out.push(Line::from(vec![
             Span::raw("  "),
@@ -351,15 +356,6 @@ impl App {
                 };
                 out.push(Line::styled(format!("  ! {issue}"), fg(c)));
             }
-        }
-        if !i.notes.is_empty() {
-            out.push(Line::raw(""));
-            out.extend(
-                i.notes
-                    .expose()
-                    .lines()
-                    .map(|l| Line::raw(format!("  {}", one_line(l)))),
-            );
         }
         out
     }
@@ -399,15 +395,19 @@ impl App {
     }
 
     fn render_bar(&self, f: &mut Frame, area: Rect) {
-        let mut left = vec![
-            Span::styled(
-                " rcred ",
-                fg(pal().bar_bg)
-                    .bg(pal().accent)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            muted(format!(" {}", self.scope.label())),
-        ];
+        let mut left = vec![Span::styled(
+            " rcred ",
+            fg(pal().bar_bg)
+                .bg(pal().accent)
+                .add_modifier(Modifier::BOLD),
+        )];
+        if !self.cfg.project.is_empty() {
+            left.push(Span::styled(
+                format!(" {} ", self.cfg.project),
+                fg(pal().accent2).add_modifier(Modifier::BOLD),
+            ));
+        }
+        left.push(muted(format!(" {}", self.scope.label())));
         if let (Some(_), Some(i)) = (&self.detail, self.selected()) {
             left.push(muted(format!(" › {}", i.path)));
         }
@@ -531,7 +531,7 @@ impl App {
                     f,
                     area,
                     "command",
-                    "web api databricks database … · expiring health new sync undo theme lock q",
+                    "web api databricks database … · project expiring health new sync undo theme lock q",
                     vec![Line::from(l)],
                 );
             }
@@ -673,7 +673,7 @@ fn render_form(f: &mut Frame, body: Rect, form: &Form) {
     for (n, r) in form.rows.iter().enumerate() {
         let l = form_row(r, n == form.cur && form.adding.is_none());
         if n == form.cur {
-            // Follow the cursor inside long notes too.
+            // Follow the cursor inside long values, such as a key.
             let (before, _) = r.edit.split();
             at = lines.len() + before.matches('\n').count().min(l.len().saturating_sub(1));
         }
@@ -718,6 +718,7 @@ const HELP: &[(&str, &str)] = &[
     ("ctrl+k", "search everything"),
     ("tab / shift+tab", "next / previous category"),
     ("j k  gg G  ctrl+d/u", "move"),
+    ("P", "switch project (k9s-style; remembered)"),
     ("p", "preview pane (110+ columns)"),
     ("S / ctrl+r", "sync / reload"),
     ("space  :", "menu · command line"),

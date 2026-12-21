@@ -77,7 +77,7 @@ fn list_shows_items_and_counts_but_no_secret() {
         "dbx/prod/pat",
         "Databricks",
         "expired",
-        "client_id-1",
+        "CLIENT_ID-1",
         "••••",
         "y copy",
     ] {
@@ -149,11 +149,11 @@ fn copy_keys() {
     };
     assert_eq!(
         copied("y"),
-        ("client_secret".into(), "MARKER-new-Aa1".into())
+        ("CLIENT_SECRET".into(), "MARKER-new-Aa1".into())
     );
-    assert_eq!(copied("Y").0, "client_id");
-    assert_eq!(copied("ly").0, "client_secret");
-    assert_eq!(copied("ljy").0, "tenant_id");
+    assert_eq!(copied("Y").0, "CLIENT_ID");
+    assert_eq!(copied("ly").0, "CLIENT_SECRET");
+    assert_eq!(copied("ljy").0, "TENANT_ID");
     let mut a = app();
     press(&mut a, "fG");
     for _ in 0..9 {
@@ -162,7 +162,7 @@ fn copy_keys() {
     code(&mut a, KeyCode::Enter);
     match &a.take_effects()[..] {
         [Effect::Copy { what, value }] => {
-            assert_eq!(what, "old client_secret");
+            assert_eq!(what, "old CLIENT_SECRET");
             assert_eq!(value.expose(), "MARKER-1-Aa1");
         }
         e => panic!("{e:?}"),
@@ -234,12 +234,17 @@ fn new_item_form() {
     let mut a = app();
     press(&mut a, ":new web");
     code(&mut a, KeyCode::Enter);
-    press(&mut a, "web/new");
+    // project, env (left empty), aliases, name (left empty)
+    press(&mut a, "web");
+    code(&mut a, KeyCode::Tab);
+    code(&mut a, KeyCode::Tab);
+    press(&mut a, "new");
+    code(&mut a, KeyCode::Tab);
     code(&mut a, KeyCode::Tab);
     press(&mut a, "ada");
     ctrl(&mut a, 's');
     assert!(a.take_effects().is_empty(), "a secret is required");
-    assert!(screen(&mut a).contains("password is empty"));
+    assert!(screen(&mut a).contains("PASSWORD is empty"));
     code(&mut a, KeyCode::Tab);
     a.paste("pa ss\n");
     let s = screen(&mut a);
@@ -262,6 +267,8 @@ fn new_item_form() {
 fn edit_keeps_the_secret_unless_replaced() {
     let mut a = app();
     press(&mut a, "e");
+    code(&mut a, KeyCode::Tab);
+    code(&mut a, KeyCode::Tab);
     press(&mut a, "2");
     let (i, new) = save(&mut a);
     assert!(!new);
@@ -271,8 +278,9 @@ fn edit_keeps_the_secret_unless_replaced() {
 
     let mut a = app();
     press(&mut a, "e");
-    code(&mut a, KeyCode::Tab);
-    code(&mut a, KeyCode::Tab);
+    for _ in 0..5 {
+        code(&mut a, KeyCode::Tab);
+    }
     ctrl(&mut a, 'g');
     let (i, _) = save(&mut a);
     assert_eq!(i.value("client_secret").unwrap().len(), 32);
@@ -304,14 +312,19 @@ fn form_adds_fields_and_guards_typing() {
 }
 
 #[test]
-fn notes_take_several_lines() {
+fn old_tags_and_notes_are_kept_but_not_shown() {
     let mut a = app();
+    let mut items = a.items.clone();
+    items[0].tags = vec!["TAGGED".into()];
+    items[0].notes = Secret::new("NOTED");
+    a.set_items(items, 0);
+    press(&mut a, "l");
+    let s = screen(&mut a);
+    assert!(!s.contains("TAGGED") && !s.contains("NOTED"), "{s}");
     press(&mut a, "e");
-    code(&mut a, KeyCode::BackTab);
-    press(&mut a, "one");
-    code(&mut a, KeyCode::Enter);
-    press(&mut a, "two");
-    assert_eq!(save(&mut a).0.notes.expose(), "one\ntwo");
+    assert!(!screen(&mut a).contains("NOTED"));
+    let (i, _) = save(&mut a);
+    assert_eq!((i.tags[0].as_str(), i.notes.expose()), ("TAGGED", "NOTED"));
 }
 
 #[test]
@@ -345,7 +358,7 @@ fn scopes_filter_search_and_commands() {
     assert_eq!(a.visible().len(), 1);
     code(&mut a, KeyCode::Enter);
     press(&mut a, "y");
-    assert!(matches!(&a.take_effects()[..], [Effect::Copy { what, .. }] if what == "token"));
+    assert!(matches!(&a.take_effects()[..], [Effect::Copy { what, .. }] if what == "TOKEN"));
     code(&mut a, KeyCode::Esc);
     assert_eq!(a.visible().len(), 4);
     press(&mut a, ":health");
@@ -415,7 +428,11 @@ fn files_are_picked_by_path() {
     let mut a = app();
     press(&mut a, ":new file");
     code(&mut a, KeyCode::Enter);
-    press(&mut a, "k8s/dev");
+    press(&mut a, "k8s");
+    code(&mut a, KeyCode::Tab);
+    code(&mut a, KeyCode::Tab);
+    press(&mut a, "dev");
+    code(&mut a, KeyCode::Tab);
     code(&mut a, KeyCode::Tab);
     press(&mut a, "/tmp/x");
     ctrl(&mut a, 's');
@@ -459,4 +476,86 @@ fn copying_a_revealed_secret_is_confirmed() {
         s.contains("copied client_secret") && s.contains("hides in"),
         "{s}"
     );
+}
+
+fn picked(a: &mut App) -> Vec<String> {
+    match &a.popup {
+        Some(Popup::Pick { rows, .. }) => rows.iter().map(|r| r.label.clone()).collect(),
+        _ => panic!("no picker"),
+    }
+}
+
+#[test]
+fn projects_scope_the_list_and_are_remembered() {
+    let mut a = app();
+    press(&mut a, "P");
+    assert_eq!(
+        picked(&mut a),
+        ["all projects", "azure", "dbx", "web", "zz"]
+    );
+    // Down to "dbx".
+    press(&mut a, "jj");
+    code(&mut a, KeyCode::Enter);
+    assert_eq!(a.cfg.project, "dbx");
+    assert!(a.take_effects().contains(&Effect::SaveConfig));
+    assert_eq!(a.visible().len(), 1);
+    let s = screen(&mut a);
+    assert!(
+        s.contains(" dbx ") && !s.contains("azure/uat/deployer"),
+        "{s}"
+    );
+    // Sidebar counts follow the project.
+    assert!(a.scopes().iter().all(|(_, n)| *n <= 1));
+
+    press(&mut a, ":project azure");
+    code(&mut a, KeyCode::Enter);
+    assert_eq!(a.visible()[0].path, "azure/uat/deployer");
+    press(&mut a, ":project nope");
+    code(&mut a, KeyCode::Enter);
+    assert_eq!(a.cfg.project, "azure");
+    press(&mut a, ":project all");
+    code(&mut a, KeyCode::Enter);
+    assert_eq!(a.visible().len(), 4);
+}
+
+#[test]
+fn new_items_start_in_the_current_project() {
+    let cfg = Config {
+        project: "azure".into(),
+        tenant_id: "tenant-x".into(),
+        ..Config::default()
+    };
+    let mut a = App::new(cfg, Instant::now());
+    a.set_items(app().items.clone(), 0);
+    press(&mut a, ":new azure-sp");
+    code(&mut a, KeyCode::Enter);
+    // The only env in "azure" is filled in, so typing goes to the alias.
+    press(&mut a, "sp-new");
+    code(&mut a, KeyCode::Tab);
+    press(&mut a, "Ingest SP");
+    code(&mut a, KeyCode::Tab);
+    press(&mut a, "cid");
+    code(&mut a, KeyCode::Tab);
+    a.paste("s3cret");
+    let (i, _) = save(&mut a);
+    assert_eq!(i.path, "azure/uat/sp-new");
+    assert_eq!(
+        (i.name.as_str(), &i.aliases[..]),
+        ("Ingest SP", &["sp-new".to_owned()][..])
+    );
+    assert_eq!(i.value("tenant_id"), Some("tenant-x"));
+    assert_eq!(i.value("client_id"), Some("cid"));
+}
+
+#[test]
+fn saving_into_another_project_follows_it() {
+    let mut a = app();
+    press(&mut a, ":project web");
+    code(&mut a, KeyCode::Enter);
+    let mut items = a.items.clone();
+    items.push(item("9", "web", "ops/prod/vpn"));
+    a.set_items(items, 0);
+    a.saved(Ok("ops/prod/vpn".into()));
+    assert_eq!(a.cfg.project, "ops");
+    assert_eq!(a.selected().unwrap().path, "ops/prod/vpn");
 }

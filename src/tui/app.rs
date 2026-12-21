@@ -13,6 +13,7 @@ use super::theme;
 use crate::config::Config;
 use crate::health::{self, Issue};
 use crate::kinds::{self, KINDS, Kind};
+use crate::vault::item::{aliases_for, path_for, project_of, split_path};
 use crate::vault::{Item, Secret};
 use crate::{date, env_run, generate, import_csv, search};
 
@@ -66,17 +67,17 @@ impl Scope {
 }
 
 pub enum RowKind {
-    Path,
+    Project,
+    Env,
+    Name,
     Field {
         name: String,
         secret: bool,
         had: bool,
     },
     File,
-    Tags,
     Aliases,
     Expires,
-    Notes,
 }
 
 pub struct Row {
@@ -97,33 +98,34 @@ impl Row {
 
     pub fn label(&self) -> String {
         match &self.kind {
-            RowKind::Path => "path".into(),
+            RowKind::Project => "project".into(),
+            RowKind::Env => "env".into(),
+            RowKind::Name => "name".into(),
             RowKind::Field { name, .. } => name.clone(),
             RowKind::File => "file to store".into(),
-            RowKind::Tags => "tags".into(),
             RowKind::Aliases => "aliases".into(),
             RowKind::Expires => "expires".into(),
-            RowKind::Notes => "notes".into(),
         }
     }
 
     pub fn hint(&self) -> &'static str {
         match &self.kind {
-            RowKind::Path => "platform/env/name, e.g. azure/dev/deployer",
+            RowKind::Project => "e.g. ingest",
+            RowKind::Env => "dev, uat, prod (optional)",
+            RowKind::Name => "optional label, e.g. Ingest deployer SP",
             RowKind::Field {
                 secret: true,
                 had: true,
                 ..
             } => "unchanged · type to replace · ctrl+g generate",
             RowKind::Field { secret: true, .. } => "ctrl+g generate · ctrl+r show",
-            RowKind::Field { name, .. } if name == "engine" => {
+            RowKind::Field { name, .. } if name.eq_ignore_ascii_case("engine") => {
                 "postgres, mysql, oracle, sqlserver, …"
             }
             RowKind::Field { .. } => "",
             RowKind::File => "~/path/to/file",
-            RowKind::Tags | RowKind::Aliases => "comma-separated",
+            RowKind::Aliases => "the first names the path, e.g. sp-deployer; more after commas",
             RowKind::Expires => "YYYY-MM-DD or 90d",
-            RowKind::Notes => "",
         }
     }
 }
@@ -146,13 +148,24 @@ impl Form {
     fn open(item: Item, new: bool) -> Form {
         let kind = kinds::get(&item.kind);
         let file = kinds::is_file(&item);
-        let mut rows = vec![Row::new(RowKind::Path, &item.path)];
+        let (project, env, _) = split_path(&item.path);
+        let aliases = if item.path.is_empty() {
+            Vec::new()
+        } else {
+            aliases_for(&item.path, &item.aliases)
+        };
+        let mut rows = vec![
+            Row::new(RowKind::Project, &project),
+            Row::new(RowKind::Env, &env),
+            Row::new(RowKind::Aliases, &aliases.join(", ")),
+            Row::new(RowKind::Name, &item.name),
+        ];
         if file && new {
             rows.push(Row::new(RowKind::File, ""));
         }
         for f in &item.fields {
             // File contents come from disk, not from typing.
-            if file && kind.spec(&f.name).is_some() && f.name != "passphrase" {
+            if file && kind.spec(&f.name).is_some() && !f.name.eq_ignore_ascii_case("passphrase") {
                 continue;
             }
             let field = RowKind::Field {
@@ -168,11 +181,6 @@ impl Form {
             RowKind::Expires,
             item.expires.as_deref().unwrap_or(""),
         ));
-        rows.push(Row::new(RowKind::Tags, &item.tags.join(", ")));
-        rows.push(Row::new(RowKind::Aliases, &item.aliases.join(", ")));
-        let mut notes = Row::new(RowKind::Notes, item.notes.expose());
-        notes.edit.multiline = true;
-        rows.push(notes);
         Form {
             title: if new {
                 format!("new · {}", kind.label)
@@ -196,13 +204,25 @@ impl Form {
         let mut i = self.item.clone();
         let now = date::now();
         let mut file = None;
+        let part = |k: fn(&RowKind) -> bool| {
+            self.rows
+                .iter()
+                .find(|r| k(&r.kind))
+                .map(|r| r.edit.text())
+                .unwrap_or_default()
+        };
+        i.aliases = import_csv::list(part(|k| matches!(k, RowKind::Aliases)));
+        i.name = part(|k| matches!(k, RowKind::Name)).trim().to_owned();
+        i.path = path_for(
+            part(|k| matches!(k, RowKind::Project)),
+            part(|k| matches!(k, RowKind::Env)),
+            &i.aliases,
+        )
+        .map_err(|e| e.to_string())?;
         for r in &self.rows {
             let t = r.edit.text();
             match &r.kind {
-                RowKind::Path => {
-                    i.path = t.trim().trim_matches('/').to_owned();
-                    crate::vault::item::check_path(&i.path).map_err(|e| e.to_string())?;
-                }
+                RowKind::Project | RowKind::Env | RowKind::Name | RowKind::Aliases => {}
                 RowKind::File => {
                     if t.trim().is_empty() {
                         return Err("name the file to store".into());
@@ -217,15 +237,12 @@ impl Form {
                     }
                 }
                 RowKind::Field { name, .. } => i.set(name, Secret::new(t.trim()), false, now),
-                RowKind::Tags => i.tags = import_csv::list(t),
-                RowKind::Aliases => i.aliases = import_csv::list(t),
                 RowKind::Expires => {
                     i.expires = match t.trim() {
                         "" => None,
                         d => Some(date::parse_input(d).ok_or("expires: use YYYY-MM-DD or 90d")?),
                     }
                 }
-                RowKind::Notes => i.notes = r.edit.secret(),
             }
         }
         if self.new && file.is_none() && i.primary().is_none_or(|f| f.value.is_empty()) {
@@ -251,6 +268,8 @@ pub enum Action {
     CopyField(String),
     CopyOld(usize),
     Theme(&'static str),
+    /// Shows one project; empty shows all.
+    Project(String),
     Scope(Scope),
     Edit,
     Rotate,
@@ -261,6 +280,7 @@ pub enum Action {
     Quit,
     PickKind,
     PickTheme,
+    PickProject,
     Search,
 }
 
@@ -309,6 +329,7 @@ pub const LEADER: &[(char, &str, Action)] = &[
     ('e', "expiring", Action::Scope(Scope::Expiring)),
     ('h', "needs attention", Action::Scope(Scope::Health)),
     ('n', "new credential", Action::PickKind),
+    ('p', "switch project", Action::PickProject),
     ('s', "sync", Action::Sync),
     ('u', "undo last change", Action::Undo),
     ('t', "theme", Action::PickTheme),
@@ -458,6 +479,10 @@ impl App {
                     if !self.visible().iter().any(|i| i.id == id) {
                         self.scope = Scope::All;
                         self.filter = TextEdit::new("");
+                        let p = project_of(&path).to_owned();
+                        if !self.cfg.project.is_empty() && p != self.cfg.project {
+                            self.act(Action::Project(p));
+                        }
                     }
                     self.select(&id);
                 }
@@ -551,18 +576,36 @@ impl App {
 
     // --- What is selected ---
 
-    pub fn in_scope(&self, i: &Item, s: Scope) -> bool {
-        match s {
-            Scope::All => true,
-            Scope::Kind(n) => kinds::get(&i.kind).id == KINDS[n].id,
-            Scope::Expiring => {
-                health::days_left(i, self.today).is_some_and(|d| d <= self.cfg.expiry_days)
-            }
-            Scope::Health => self
-                .health
-                .get(&i.id)
-                .is_some_and(|v| v.iter().any(Issue::is_serious)),
+    /// In the current project, or any project when none is chosen.
+    pub fn in_project(&self, i: &Item) -> bool {
+        self.cfg.project.is_empty() || project_of(&i.path) == self.cfg.project
+    }
+
+    /// Projects in use with their item counts, by name.
+    pub fn projects(&self) -> Vec<(String, usize)> {
+        let mut m: BTreeMap<&str, usize> = BTreeMap::new();
+        for i in &self.items {
+            *m.entry(project_of(&i.path)).or_default() += 1;
         }
+        m.into_iter()
+            .filter(|(p, _)| !p.is_empty())
+            .map(|(p, n)| (p.to_owned(), n))
+            .collect()
+    }
+
+    pub fn in_scope(&self, i: &Item, s: Scope) -> bool {
+        self.in_project(i)
+            && match s {
+                Scope::All => true,
+                Scope::Kind(n) => kinds::get(&i.kind).id == KINDS[n].id,
+                Scope::Expiring => {
+                    health::days_left(i, self.today).is_some_and(|d| d <= self.cfg.expiry_days)
+                }
+                Scope::Health => self
+                    .health
+                    .get(&i.id)
+                    .is_some_and(|v| v.iter().any(Issue::is_serious)),
+            }
     }
 
     pub fn visible(&self) -> Vec<&Item> {
@@ -581,7 +624,7 @@ impl App {
     /// Entries of the sidebar: All, every kind in use, then the two reports.
     pub fn scopes(&self) -> Vec<(Scope, usize)> {
         let count = |s| self.items.iter().filter(|i| self.in_scope(i, s)).count();
-        let mut v = vec![(Scope::All, self.items.len())];
+        let mut v = vec![(Scope::All, count(Scope::All))];
         v.extend(
             (0..KINDS.len())
                 .map(|n| (Scope::Kind(n), count(Scope::Kind(n))))
@@ -783,6 +826,7 @@ impl App {
             KeyCode::Char('n') => self.act(Action::PickKind),
             KeyCode::Char('u') => self.act(Action::Undo),
             KeyCode::Char('S') => self.act(Action::Sync),
+            KeyCode::Char('P') => self.act(Action::PickProject),
             KeyCode::Char('y') => {
                 if let Some(f) = self.target_field() {
                     self.act(Action::CopyField(f));
@@ -985,7 +1029,7 @@ impl App {
                 let Some((i, f)) = self.selected().and_then(|i| Some((i, i.field(&name)?))) else {
                     return;
                 };
-                if name == "content" && i.value("encoding") == Some("base64") {
+                if name.eq_ignore_ascii_case("content") && i.value("encoding") == Some("base64") {
                     return self.toast_err("a binary file; x writes it to disk");
                 }
                 let e = Effect::Copy {
@@ -1024,6 +1068,39 @@ impl App {
                     self.effects.push(Effect::SaveConfig);
                 }
             }
+            Action::PickProject => {
+                let all = PickRow {
+                    label: "all projects".into(),
+                    detail: self.items.len().to_string(),
+                    action: Action::Project(String::new()),
+                };
+                let rows: Vec<PickRow> = std::iter::once(all)
+                    .chain(self.projects().into_iter().map(|(p, n)| PickRow {
+                        label: p.clone(),
+                        detail: n.to_string(),
+                        action: Action::Project(p),
+                    }))
+                    .collect();
+                let cursor = rows
+                    .iter()
+                    .position(|r| r.action == Action::Project(self.cfg.project.clone()))
+                    .unwrap_or(0);
+                self.popup = Some(Popup::Pick {
+                    title: "project".into(),
+                    rows,
+                    cursor,
+                });
+            }
+            Action::Project(p) => {
+                if p != self.cfg.project {
+                    self.cfg.project = p;
+                    self.effects.push(Effect::SaveConfig);
+                }
+                self.detail = None;
+                self.cursor = 0;
+                self.offset = 0;
+                self.clamp();
+            }
             Action::Undo => self.effects.push(Effect::Undo),
             Action::Sync => self.effects.push(Effect::Sync),
             Action::Lock => self.lock(),
@@ -1032,8 +1109,50 @@ impl App {
         }
     }
 
+    /// The form starts in the current project, in its env when the project
+    /// has only one, and with the configured tenant.
     pub fn new_item(&mut self, kind: &Kind) {
-        self.popup = Some(Popup::Form(Box::new(Form::open(kind.blank(), true))));
+        let mut item = kind.blank();
+        if !self.cfg.tenant_id.is_empty() && item.field("tenant_id").is_some() {
+            item.set(
+                "tenant_id",
+                Secret::new(self.cfg.tenant_id.trim()),
+                false,
+                0,
+            );
+        }
+        let mut f = Form::open(item, true);
+        let project = self.cfg.project.clone();
+        if !project.is_empty() {
+            let envs: std::collections::BTreeSet<String> = self
+                .items
+                .iter()
+                .filter(|i| project_of(&i.path) == project)
+                .map(|i| split_path(&i.path).1)
+                .collect();
+            let env = match envs.len() {
+                1 => envs.into_iter().next().unwrap_or_default(),
+                _ => String::new(),
+            };
+            for r in &mut f.rows {
+                match r.kind {
+                    RowKind::Project => r.edit = TextEdit::new(&project),
+                    RowKind::Env => r.edit = TextEdit::new(&env),
+                    _ => {}
+                }
+            }
+            // Typing starts at the first part still to fill in.
+            let next = if env.is_empty() { 1 } else { 2 };
+            f.cur = f
+                .rows
+                .iter()
+                .position(|r| match next {
+                    1 => matches!(r.kind, RowKind::Env),
+                    _ => matches!(r.kind, RowKind::Aliases),
+                })
+                .unwrap_or(0);
+        }
+        self.popup = Some(Popup::Form(Box::new(f)));
     }
 
     /// Opens the edit form for a path or alias.
@@ -1286,6 +1405,14 @@ impl App {
             "undo" => self.act(Action::Undo),
             "lock" => self.act(Action::Lock),
             "help" => self.act(Action::Help),
+            "project" | "projects" => match arg {
+                "" => self.act(Action::PickProject),
+                "all" | "-" => self.act(Action::Project(String::new())),
+                p if self.projects().iter().any(|(n, _)| n == p) => {
+                    self.act(Action::Project(p.to_owned()));
+                }
+                p => self.toast_err(format!("no project {}", crate::commands::clean(p))),
+            },
             "theme" => match theme::names().into_iter().find(|n| *n == arg) {
                 Some(n) => self.act(Action::Theme(n)),
                 None => self.act(Action::PickTheme),

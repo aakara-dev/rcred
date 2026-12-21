@@ -6,22 +6,22 @@ vault. One Rust binary, a k9s-style TUI plus a CLI for scripts. No account and
 no server.
 
 ```text
-                     │ All (5)                                        │ ◆ azure/uat/sp-dbx-deployer
- All               5 │▌◆ azure/uat/sp-dbx-deployer                12d │
- Web               1 │ ◈ dbx/dev/ws-ingest/pat              ! expired │  kind            Azure SP
- Azure SP          1 │ ◈ dbx/prod/ws-core/pat               !     80d │  client_id       1111-2222
- Databricks        2 │ ▣ onprem/prod/pg-dwh01                         │  client_secret   ••••••••••••
- Databases         1 │ ◍ web/jira                           !         │  tenant_id       3333-4444
- Expiring          2 │                                                │  expires         2027-01-01  12d
- Needs attention   3 │                                                │  tags            uat, cicd
- rcred  All                            copied client_secret · clears in 41s
+                     │ All (5)                                        │ ◆ ingest/uat/sp-deployer
+ All               5 │▌◆ ingest/uat/sp-deployer                   12d │
+ Web               1 │ ◈ ingest/dev/sp-etl                  ! expired │  name            Ingest deployer SP
+ Azure SP          1 │ ◈ core/prod/sp-etl                   !     80d │  kind            Azure SP
+ Databricks        2 │ ▣ core/prod/pg-dwh                             │  CLIENT_ID       1111-2222
+ Databases         1 │ ◍ tools/jira                         !         │  CLIENT_SECRET   ••••••••••••
+ Expiring          2 │                                                │  TENANT_ID       3333-4444
+ Needs attention   3 │                                                │  expires         2027-01-01  12d
+ rcred  All                            copied CLIENT_SECRET · clears in 41s
 ```
 
 ## Install
 
 ```sh
 brew install aakara-dev/tap/rcred      # Apple Silicon Mac, or Linux (ARM, x86_64)
-rcred --version                        # expected: rcred 0.1.0
+rcred --version                        # expected: rcred 0.2.0
 ```
 
 From source: `cargo install --locked --git https://github.com/aakara-dev/rcred`
@@ -57,9 +57,10 @@ because the program changed. Choose *Always Allow*.
 | `x` / `L` | write a stored file to disk / load an SSH key into ssh-agent |
 | `/` · `ctrl+k` | filter this list · search everything |
 | `tab` | next category |
+| `P` | switch project, like k9s namespaces; remembered between runs |
 | `p` | preview pane (110+ columns) |
 | `S` / `ctrl+r` | sync / reload |
-| `space` · `:` | menu · commands (`:azure-sp`, `:expiring`, `:health`, `:new web`, `:theme nord`) |
+| `space` · `:` | menu · commands (`:azure-sp`, `:expiring`, `:health`, `:new web`, `:project ingest`, `:theme nord`) |
 | `ctrl+l` | lock |
 | `?` | all keys |
 
@@ -71,16 +72,16 @@ The TUI locks after 10 minutes without a key press; any key opens it again.
 ## The CLI
 
 ```sh
-rcred add web/jira -f username=ada -f url=https://jira.example.com   # asks for the password
-rcred add dbx/dev/pat -k databricks --generate --expires 90d
-echo "$TOKEN" | rcred add api/github -k api --stdin
-rcred list dbx                      # fuzzy search; --json for scripts
-rcred show azure/dev/deployer       # secrets masked
-rcred get azure/dev/deployer        # copies the main secret
-rcred get azure/dev/deployer tenant_id
-rcred get api/github --stdout       # prints it: the only way to see one in the CLI
-rcred rotate dbx/dev/pat --expires 90d
-rcred edit dbx/dev/pat --tags etl   # with no flags, opens the form
+rcred add tools/jira -f USERNAME=ada -f URL=https://jira.example.com  # asks for the password
+rcred add core/prod/sp-etl -k databricks --generate --expires 90d
+echo "$TOKEN" | rcred add tools/github -k api --name "GitHub CI bot" --stdin
+rcred list etl                      # fuzzy search; --json for scripts
+rcred show ingest/dev/sp-deployer   # secrets masked
+rcred get ingest/dev/sp-deployer    # copies the main secret
+rcred get ingest/dev/sp-deployer TENANT_ID   # field names match in any case
+rcred get github --stdout           # by alias; prints it: the only way to see one in the CLI
+rcred rotate core/prod/sp-etl --expires 90d
+rcred edit core/prod/sp-etl --aliases etl   # with no flags, opens the form
 rcred undo
 rcred expiring; rcred audit         # due, expired, weak, reused, undated
 rcred gen 24
@@ -89,18 +90,56 @@ rcred gen 24
 Secrets are never accepted as arguments, because those end up in shell history.
 Items can be named by path or by alias.
 
-Kinds (`-k`): `web`, `api`, `azure-sp`, `azure-storage`, `databricks`,
-`database`, `service`, `ssh`, `file`, `note`, `custom`.
+### Projects
+
+A path reads as `project/env/alias`: `ingest/dev/sp-deployer` is the
+credential with alias `sp-deployer` in project `ingest`, env `dev`. The env
+is optional (`ingest/sp-deployer`). The form asks for project, env, aliases
+(the first one names the path) and an optional **name**, a label such as
+"Ingest deployer SP". `P` shows one project at a time; new items start in it.
+
+```sh
+rcred add ingest/dev/sp-deployer -k azure-sp -f CLIENT_ID=1111-2222 --expires 365d
+rcred list --project ingest          # or -p ingest; --json adds project, env, alias
+```
+
+An alias also finds the item on its own (`rcred get sp-deployer`). When the
+same alias is in several envs, rcred lists them instead of guessing.
+
+Subscriptions and Databricks workspaces are fields of a credential
+(`SUBSCRIPTION_ID`, `HOST`), not part of the path: one project has several.
+With one Azure tenant, set `tenant_id` in the settings and new service
+principals get it filled in.
+
+Kinds (`-k`) and their fields:
+
+| Kind | Fields (secret in bold) | `rcred run` sets |
+|---|---|---|
+| `azure-sp` | CLIENT_ID, **CLIENT_SECRET**, TENANT_ID, SUBSCRIPTION_ID | ARM_CLIENT_ID, ARM_CLIENT_SECRET, ARM_TENANT_ID, ARM_SUBSCRIPTION_ID |
+| `databricks` | CLIENT_ID, **TOKEN**, HOST | DATABRICKS_TOKEN, DATABRICKS_HOST |
+| `azure-storage` | ACCOUNT, **ACCESS_KEY**, **SAS_TOKEN**, SUBSCRIPTION_ID, RESOURCE_GROUP | AZURE_STORAGE_ACCOUNT, AZURE_STORAGE_KEY, AZURE_STORAGE_SAS_TOKEN |
+| `api` | USERNAME, **TOKEN**, URL, SCOPES | API_TOKEN, API_URL |
+| `web` | USERNAME, **PASSWORD**, URL | WEB_USERNAME, WEB_PASSWORD |
+| `database` | ENGINE, HOST, PORT, DATABASE, USERNAME, **PASSWORD** | PG\*, MYSQL\_\* or DB\_\* |
+| `service` | USERNAME, **PASSWORD**, DOMAIN, USED_BY, URL | SVC_USERNAME, SVC_PASSWORD |
+| `ssh` | **PRIVATE_KEY**, **PASSPHRASE**, PUBLIC_KEY | SSH_PASSPHRASE |
+| `file`, `note`, `custom` | **CONTENT**, **NOTE**, or USERNAME + **SECRET** | SECRET |
+
+Every kind also has expires and aliases. `ctrl+n` in the form adds any other
+field. A Databricks CLIENT_ID sets no variable: next to a token the
+databricks CLI refuses to pick a sign-in method. Items from older versions
+keep working: their lower-case fields (and a Databricks `pat`) take these
+names when read.
 
 ### Run a command with secrets
 
 ```sh
 rcred run azure/dev/deployer -- terraform plan       # ARM_CLIENT_ID, ARM_CLIENT_SECRET, ...
-rcred run dbx/dev/pat onprem/pg -- ./load.sh         # several at once
-rcred edit api/github --env token=GITHUB_TOKEN       # choose the variable
+rcred run core/prod/sp-etl core/prod/pg-dwh -- ./load.sh   # several at once
+rcred edit tools/github --env TOKEN=GITHUB_TOKEN     # choose the variable
 ```
 
-`rcred show PATH` lists the variables. Databases with `engine=postgres` or
+`rcred show PATH` lists the variables. Databases with `ENGINE=postgres` or
 `mysql` use the names those tools expect (`PGPASSWORD`, `MYSQL_PWD`, ...).
 
 A value of the form `keyvault://VAULT/SECRET` is a pointer: it is fetched with
@@ -115,10 +154,41 @@ rcred ssh import ~/.ssh/id_ed25519 ssh/work
 rcred ssh load ssh/work --ttl 8h                     # never written to disk
 ```
 
+### Import many at once (YAML)
+
+[`examples/import.yaml`](examples/import.yaml) shows every kind. In short:
+
+```yaml
+project: ingest            # defaults for the items below
+env: dev
+items:
+  - kind: azure-sp
+    alias: sp-deployer     # path: ingest/dev/sp-deployer
+    name: Ingest deployer SP
+    expires: 2027-06-30
+    fields:
+      CLIENT_ID: 00000000-0000-0000-0000-000000000001
+      CLIENT_SECRET: replace-me
+  - kind: databricks
+    env: prod              # overrides the default
+    alias: sp-etl
+    fields: {CLIENT_ID: 0000-0003, TOKEN: replace-me, HOST: https://adb-0.azuredatabricks.net}
+```
+
+```sh
+rcred import yaml secrets.yaml --dry-run   # what would be added or changed
+rcred import yaml secrets.yaml && rm secrets.yaml
+```
+
+The whole file is checked first: if anything is wrong, nothing is imported
+and every problem is listed, without values. Items that exist are updated:
+changed secrets move to the old values, and `rcred undo` reverts each change.
+Running the same file again changes nothing.
+
 ### Import a CSV
 
-`path` and `password` columns are required; `kind`, `tags`, `aliases`,
-`expires` and `notes` are optional, and other columns become fields.
+`path` and `password` columns are required; `kind`, `name`, `aliases` and
+`expires` are optional, and other columns become fields.
 
 ```sh
 rcred import csv secrets.csv && rm secrets.csv
@@ -172,6 +242,8 @@ reveal_seconds: 15
 lock_minutes: 10         # 0 never locks
 expiry_days: 30
 keychain: true           # or use: rcred keychain on|off
+project: ""              # the project the TUI shows; set with P
+tenant_id: ""            # filled into new azure-sp items
 ```
 
 ## Security
@@ -184,7 +256,7 @@ keychain: true           # or use: rcred keychain on|off
 | `vault/recipients` | public keys that can read the vault |
 | `identity.age` | your private key, encrypted with the master password; never synced |
 
-Names, tags and notes are encrypted too. A synced folder shows only how many
+Paths, names and aliases are encrypted too. A synced folder shows only how many
 credentials there are, their rough size, and when they change.
 
 **Protected against:** a leaked sync folder, secrets in shell history,

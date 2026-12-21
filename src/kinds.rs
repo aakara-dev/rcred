@@ -59,9 +59,9 @@ pub const KINDS: &[Kind] = &[
         icon: "◍",
         rotates: false,
         fields: &[
-            env("username", "WEB_USERNAME"),
-            secret("password", "WEB_PASSWORD"),
-            plain("url"),
+            env("USERNAME", "WEB_USERNAME"),
+            secret("PASSWORD", "WEB_PASSWORD"),
+            plain("URL"),
         ],
     },
     Kind {
@@ -70,10 +70,10 @@ pub const KINDS: &[Kind] = &[
         icon: "⌁",
         rotates: true,
         fields: &[
-            plain("username"),
-            secret("token", "API_TOKEN"),
-            env("url", "API_URL"),
-            plain("scopes"),
+            plain("USERNAME"),
+            secret("TOKEN", "API_TOKEN"),
+            env("URL", "API_URL"),
+            plain("SCOPES"),
         ],
     },
     Kind {
@@ -82,11 +82,10 @@ pub const KINDS: &[Kind] = &[
         icon: "◆",
         rotates: true,
         fields: &[
-            env("client_id", "ARM_CLIENT_ID"),
-            secret("client_secret", "ARM_CLIENT_SECRET"),
-            env("tenant_id", "ARM_TENANT_ID"),
-            env("subscription_id", "ARM_SUBSCRIPTION_ID"),
-            plain("url"),
+            env("CLIENT_ID", "ARM_CLIENT_ID"),
+            secret("CLIENT_SECRET", "ARM_CLIENT_SECRET"),
+            env("TENANT_ID", "ARM_TENANT_ID"),
+            env("SUBSCRIPTION_ID", "ARM_SUBSCRIPTION_ID"),
         ],
     },
     Kind {
@@ -95,10 +94,11 @@ pub const KINDS: &[Kind] = &[
         icon: "▤",
         rotates: true,
         fields: &[
-            env("account", "AZURE_STORAGE_ACCOUNT"),
-            secret("access_key", "AZURE_STORAGE_KEY"),
-            plain("resource_group"),
-            plain("subscription"),
+            env("ACCOUNT", "AZURE_STORAGE_ACCOUNT"),
+            secret("ACCESS_KEY", "AZURE_STORAGE_KEY"),
+            secret("SAS_TOKEN", "AZURE_STORAGE_SAS_TOKEN"),
+            plain("SUBSCRIPTION_ID"),
+            plain("RESOURCE_GROUP"),
         ],
     },
     Kind {
@@ -107,9 +107,12 @@ pub const KINDS: &[Kind] = &[
         icon: "◈",
         rotates: true,
         fields: &[
-            env("host", "DATABRICKS_HOST"),
-            secret("token", "DATABRICKS_TOKEN"),
-            plain("username"),
+            // The service principal's application id. It sets no
+            // DATABRICKS_CLIENT_ID: next to a token the databricks CLI
+            // refuses to choose between two ways of signing in.
+            plain("CLIENT_ID"),
+            secret("TOKEN", "DATABRICKS_TOKEN"),
+            env("HOST", "DATABRICKS_HOST"),
         ],
     },
     Kind {
@@ -119,12 +122,12 @@ pub const KINDS: &[Kind] = &[
         rotates: true,
         // Variable names depend on the engine, see `env_name`.
         fields: &[
-            plain("engine"),
-            env("host", "DB_HOST"),
-            env("port", "DB_PORT"),
-            env("database", "DB_NAME"),
-            env("username", "DB_USER"),
-            secret("password", "DB_PASSWORD"),
+            plain("ENGINE"),
+            env("HOST", "DB_HOST"),
+            env("PORT", "DB_PORT"),
+            env("DATABASE", "DB_NAME"),
+            env("USERNAME", "DB_USER"),
+            secret("PASSWORD", "DB_PASSWORD"),
         ],
     },
     Kind {
@@ -133,11 +136,11 @@ pub const KINDS: &[Kind] = &[
         icon: "⚙",
         rotates: true,
         fields: &[
-            env("username", "SVC_USERNAME"),
-            secret("password", "SVC_PASSWORD"),
-            plain("domain"),
-            plain("used_by"),
-            plain("url"),
+            env("USERNAME", "SVC_USERNAME"),
+            secret("PASSWORD", "SVC_PASSWORD"),
+            plain("DOMAIN"),
+            plain("USED_BY"),
+            plain("URL"),
         ],
     },
     Kind {
@@ -146,9 +149,9 @@ pub const KINDS: &[Kind] = &[
         icon: "⚿",
         rotates: false,
         fields: &[
-            text("private_key"),
-            secret("passphrase", "SSH_PASSPHRASE"),
-            plain("public_key"),
+            text("PRIVATE_KEY"),
+            secret("PASSPHRASE", "SSH_PASSPHRASE"),
+            plain("PUBLIC_KEY"),
         ],
     },
     Kind {
@@ -156,21 +159,21 @@ pub const KINDS: &[Kind] = &[
         label: "Files",
         icon: "▭",
         rotates: false,
-        fields: &[plain("filename"), plain("encoding"), text("content")],
+        fields: &[plain("FILENAME"), plain("ENCODING"), text("CONTENT")],
     },
     Kind {
         id: "note",
-        label: "Notes",
+        label: "Secure notes",
         icon: "✎",
         rotates: false,
-        fields: &[text("note")],
+        fields: &[text("NOTE")],
     },
     Kind {
         id: "custom",
         label: "Other",
         icon: "•",
         rotates: false,
-        fields: &[plain("username"), secret("secret", "SECRET")],
+        fields: &[plain("USERNAME"), secret("SECRET", "SECRET")],
     },
 ];
 
@@ -189,7 +192,9 @@ pub fn ids() -> Vec<&'static str> {
 
 impl Kind {
     pub fn spec(&self, field: &str) -> Option<&'static FieldSpec> {
-        self.fields.iter().find(|f| f.name == field)
+        self.fields
+            .iter()
+            .find(|f| f.name.eq_ignore_ascii_case(field))
     }
 
     /// Name of the main secret field.
@@ -197,7 +202,7 @@ impl Kind {
         self.fields
             .iter()
             .find(|f| f.secret)
-            .map_or("secret", |f| f.name)
+            .map_or("SECRET", |f| f.name)
     }
 
     pub fn blank(&self) -> Item {
@@ -218,6 +223,34 @@ impl Kind {
     }
 }
 
+/// Gives fields the kind knows their current spelling (older items have
+/// lower-case names, and renamed ones such as a Databricks `pat`).
+pub fn normalize(item: &mut Item) {
+    let kind = get(&item.kind);
+    let renamed: &[(&str, &str)] = match kind.id {
+        "databricks" => &[("pat", "TOKEN"), ("sp_id", "CLIENT_ID")],
+        "azure-storage" => &[("subscription", "SUBSCRIPTION_ID")],
+        _ => &[],
+    };
+    let canon = |name: &str| {
+        let name = renamed
+            .iter()
+            .find(|(old, _)| old.eq_ignore_ascii_case(name))
+            .map_or(name, |(_, new)| new);
+        kind.spec(name).map(|s| s.name)
+    };
+    for f in &mut item.fields {
+        if let Some(c) = canon(&f.name) {
+            f.name = c.into();
+        }
+    }
+    for o in &mut item.history {
+        if let Some(c) = canon(&o.field) {
+            o.field = c.into();
+        }
+    }
+}
+
 /// Holds a file or key rather than something to paste.
 pub fn is_file(item: &Item) -> bool {
     item.kind == "file" || item.kind == "ssh"
@@ -230,26 +263,52 @@ pub fn env_name(item: &Item, f: &Field) -> Option<String> {
     }
     if item.kind == "database" {
         let names: &[(&str, &str)] =
-            match item.value("engine").unwrap_or("").to_lowercase().as_str() {
+            match item.value("ENGINE").unwrap_or("").to_lowercase().as_str() {
                 "postgres" | "postgresql" | "pg" => &[
-                    ("host", "PGHOST"),
-                    ("port", "PGPORT"),
-                    ("database", "PGDATABASE"),
-                    ("username", "PGUSER"),
-                    ("password", "PGPASSWORD"),
+                    ("HOST", "PGHOST"),
+                    ("PORT", "PGPORT"),
+                    ("DATABASE", "PGDATABASE"),
+                    ("USERNAME", "PGUSER"),
+                    ("PASSWORD", "PGPASSWORD"),
                 ],
                 "mysql" | "mariadb" => &[
-                    ("host", "MYSQL_HOST"),
-                    ("port", "MYSQL_TCP_PORT"),
-                    ("database", "MYSQL_DATABASE"),
-                    ("username", "MYSQL_USER"),
-                    ("password", "MYSQL_PWD"),
+                    ("HOST", "MYSQL_HOST"),
+                    ("PORT", "MYSQL_TCP_PORT"),
+                    ("DATABASE", "MYSQL_DATABASE"),
+                    ("USERNAME", "MYSQL_USER"),
+                    ("PASSWORD", "MYSQL_PWD"),
                 ],
                 _ => &[],
             };
-        if let Some((_, v)) = names.iter().find(|(n, _)| *n == f.name) {
+        if let Some((_, v)) = names.iter().find(|(n, _)| n.eq_ignore_ascii_case(&f.name)) {
             return Some((*v).into());
         }
     }
     get(&item.kind).spec(&f.name)?.env.map(Into::into)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_field_names_take_the_current_spelling() {
+        let mut i = Item {
+            kind: "databricks".into(),
+            ..Default::default()
+        };
+        i.set("pat", Secret::new("a"), true, 0);
+        i.set("pat", Secret::new("b"), true, 1);
+        i.set("host", Secret::new("h"), false, 0);
+        i.set("workspace", Secret::new("w"), false, 0);
+        normalize(&mut i);
+        let names: Vec<_> = i.fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["TOKEN", "HOST", "workspace"]);
+        assert_eq!(i.history[0].field, "TOKEN");
+        assert_eq!(i.primary().unwrap().value.expose(), "b");
+        assert_eq!(
+            env_name(&i, i.field("token").unwrap()).as_deref(),
+            Some("DATABRICKS_TOKEN")
+        );
+    }
 }

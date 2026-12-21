@@ -20,6 +20,10 @@ pub struct Config {
     pub expiry_days: i64,
     /// Keep the unlock key in the OS keychain, so nothing asks for the password.
     pub keychain: bool,
+    /// The project the TUI shows; empty shows all.
+    pub project: String,
+    /// Your Azure tenant, filled into new service principals.
+    pub tenant_id: String,
 }
 
 impl Default for Config {
@@ -31,6 +35,8 @@ impl Default for Config {
             lock_minutes: 10,
             expiry_days: 30,
             keychain: true,
+            project: String::new(),
+            tenant_id: String::new(),
         }
     }
 }

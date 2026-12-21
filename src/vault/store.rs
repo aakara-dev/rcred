@@ -491,7 +491,9 @@ fn read_item(identity: &Identity, p: &Path) -> Result<Item, String> {
 }
 
 fn decode(identity: &Identity, id: &str, data: &[u8]) -> Result<Item> {
-    let item: Item = serde_json::from_slice(&identity.decrypt(data)?).context("damaged item")?;
+    let mut item: Item =
+        serde_json::from_slice(&identity.decrypt(data)?).context("damaged item")?;
+    crate::kinds::normalize(&mut item);
     // Stops a copied or renamed file from passing as another credential.
     if !is_item_id(id) || item.id != id {
         bail!("the file name does not match the item inside");

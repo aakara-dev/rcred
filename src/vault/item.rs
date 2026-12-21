@@ -69,6 +69,9 @@ pub struct Item {
     /// Changes on every save, so a stale editor cannot overwrite a newer copy.
     pub rev: String,
     pub path: String,
+    /// A label to read; the path is built from the first alias.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub name: String,
     pub kind: String,
     pub fields: Vec<Field>,
     pub tags: Vec<String>,
@@ -84,8 +87,11 @@ pub struct Item {
 }
 
 impl Item {
+    /// Field names match in any case: older items have lower-case ones.
     pub fn field(&self, name: &str) -> Option<&Field> {
-        self.fields.iter().find(|f| f.name == name)
+        self.fields
+            .iter()
+            .find(|f| f.name.eq_ignore_ascii_case(name))
     }
 
     pub fn value(&self, name: &str) -> Option<&str> {
@@ -103,14 +109,18 @@ impl Item {
     }
 
     pub fn username(&self) -> Option<&Field> {
-        ["username", "client_id", "account"]
+        ["USERNAME", "CLIENT_ID", "ACCOUNT"]
             .iter()
             .find_map(|n| self.field(n).filter(|f| !f.secret && !f.value.is_empty()))
     }
 
     /// Sets a field, adding it if needed. Replaced secrets go to the history.
     pub fn set(&mut self, name: &str, value: Secret, secret: bool, now: i64) {
-        match self.fields.iter_mut().find(|f| f.name == name) {
+        match self
+            .fields
+            .iter_mut()
+            .find(|f| f.name.eq_ignore_ascii_case(name))
+        {
             Some(f) => {
                 if f.value == value {
                     return;
@@ -120,7 +130,7 @@ impl Item {
                     self.history.insert(
                         0,
                         OldValue {
-                            field: name.to_owned(),
+                            field: f.name.clone(),
                             value: old,
                             replaced: now,
                         },
@@ -164,9 +174,78 @@ pub fn check_path(path: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Reads a path as project/env/name. The first part is the project and the
+/// last the name; anything between is the env. A one-part path is only a name.
+pub fn split_path(path: &str) -> (String, String, String) {
+    let parts: Vec<&str> = path.split('/').collect();
+    match parts.as_slice() {
+        [] => Default::default(),
+        [name] => (String::new(), String::new(), (*name).into()),
+        [project, mid @ .., name] => ((*project).into(), mid.join("/"), (*name).into()),
+    }
+}
+
+/// The inverse of `split_path`; empty parts are left out.
+pub fn join_path(project: &str, env: &str, name: &str) -> String {
+    [project, env, name]
+        .iter()
+        .map(|p| p.trim().trim_matches('/'))
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// An item's aliases with its path's last part first: the first alias is
+/// what the path is built from.
+pub fn aliases_for(path: &str, aliases: &[String]) -> Vec<String> {
+    let leaf = split_path(path).2;
+    std::iter::once(leaf.clone())
+        .chain(aliases.iter().filter(|a| **a != leaf).cloned())
+        .filter(|a| !a.trim().is_empty())
+        .collect()
+}
+
+/// The path for project, env and aliases: project/env/first-alias.
+pub fn path_for(project: &str, env: &str, aliases: &[String]) -> anyhow::Result<String> {
+    let Some(alias) = aliases.first().filter(|a| !a.trim().is_empty()) else {
+        anyhow::bail!("give it an alias, e.g. sp-deployer");
+    };
+    if alias.contains('/') {
+        anyhow::bail!("the alias {alias:?} has a slash; the path adds project and env");
+    }
+    let path = join_path(project, env, alias);
+    check_path(&path)?;
+    Ok(path)
+}
+
+/// The project an item belongs to; empty for a one-part path.
+pub fn project_of(path: &str) -> &str {
+    match path.split_once('/') {
+        Some((p, _)) => p,
+        None => "",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paths_split_into_project_env_name() {
+        let s = |p| split_path(p);
+        let t = |a: &str, b: &str, c: &str| (a.to_owned(), b.to_owned(), c.to_owned());
+        assert_eq!(s("jira"), t("", "", "jira"));
+        assert_eq!(s("ingest/sp"), t("ingest", "", "sp"));
+        assert_eq!(s("ingest/dev/sp"), t("ingest", "dev", "sp"));
+        assert_eq!(s("ingest/dev/eu/sp"), t("ingest", "dev/eu", "sp"));
+        for p in ["jira", "ingest/sp", "ingest/dev/sp", "ingest/dev/eu/sp"] {
+            let (a, b, c) = s(p);
+            assert_eq!(join_path(&a, &b, &c), p);
+        }
+        assert_eq!(join_path(" ingest ", "", "sp/"), "ingest/sp");
+        assert_eq!(project_of("ingest/dev/sp"), "ingest");
+        assert_eq!(project_of("jira"), "");
+    }
 
     #[test]
     fn debug_never_shows_values() {
