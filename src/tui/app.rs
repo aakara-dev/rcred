@@ -13,7 +13,7 @@ use super::theme;
 use crate::config::Config;
 use crate::health::{self, Issue};
 use crate::kinds::{self, KINDS, Kind};
-use crate::vault::item::{check_path, join_path, project_of, split_path};
+use crate::vault::item::{aliases_for, path_for, project_of, split_path};
 use crate::vault::{Item, Secret};
 use crate::{date, env_run, generate, import_csv, search};
 
@@ -76,10 +76,8 @@ pub enum RowKind {
         had: bool,
     },
     File,
-    Tags,
     Aliases,
     Expires,
-    Notes,
 }
 
 pub struct Row {
@@ -105,10 +103,8 @@ impl Row {
             RowKind::Name => "name".into(),
             RowKind::Field { name, .. } => name.clone(),
             RowKind::File => "file to store".into(),
-            RowKind::Tags => "tags".into(),
             RowKind::Aliases => "aliases".into(),
             RowKind::Expires => "expires".into(),
-            RowKind::Notes => "notes".into(),
         }
     }
 
@@ -116,21 +112,20 @@ impl Row {
         match &self.kind {
             RowKind::Project => "e.g. ingest",
             RowKind::Env => "dev, uat, prod (optional)",
-            RowKind::Name => "e.g. sp-deployer",
+            RowKind::Name => "optional label, e.g. Ingest deployer SP",
             RowKind::Field {
                 secret: true,
                 had: true,
                 ..
             } => "unchanged · type to replace · ctrl+g generate",
             RowKind::Field { secret: true, .. } => "ctrl+g generate · ctrl+r show",
-            RowKind::Field { name, .. } if name == "engine" => {
+            RowKind::Field { name, .. } if name.eq_ignore_ascii_case("engine") => {
                 "postgres, mysql, oracle, sqlserver, …"
             }
             RowKind::Field { .. } => "",
             RowKind::File => "~/path/to/file",
-            RowKind::Tags | RowKind::Aliases => "comma-separated",
+            RowKind::Aliases => "the first names the path, e.g. sp-deployer; more after commas",
             RowKind::Expires => "YYYY-MM-DD or 90d",
-            RowKind::Notes => "",
         }
     }
 }
@@ -153,18 +148,24 @@ impl Form {
     fn open(item: Item, new: bool) -> Form {
         let kind = kinds::get(&item.kind);
         let file = kinds::is_file(&item);
-        let (project, env, name) = split_path(&item.path);
+        let (project, env, _) = split_path(&item.path);
+        let aliases = if item.path.is_empty() {
+            Vec::new()
+        } else {
+            aliases_for(&item.path, &item.aliases)
+        };
         let mut rows = vec![
             Row::new(RowKind::Project, &project),
             Row::new(RowKind::Env, &env),
-            Row::new(RowKind::Name, &name),
+            Row::new(RowKind::Aliases, &aliases.join(", ")),
+            Row::new(RowKind::Name, &item.name),
         ];
         if file && new {
             rows.push(Row::new(RowKind::File, ""));
         }
         for f in &item.fields {
             // File contents come from disk, not from typing.
-            if file && kind.spec(&f.name).is_some() && f.name != "passphrase" {
+            if file && kind.spec(&f.name).is_some() && !f.name.eq_ignore_ascii_case("passphrase") {
                 continue;
             }
             let field = RowKind::Field {
@@ -180,11 +181,6 @@ impl Form {
             RowKind::Expires,
             item.expires.as_deref().unwrap_or(""),
         ));
-        rows.push(Row::new(RowKind::Tags, &item.tags.join(", ")));
-        rows.push(Row::new(RowKind::Aliases, &item.aliases.join(", ")));
-        let mut notes = Row::new(RowKind::Notes, item.notes.expose());
-        notes.edit.multiline = true;
-        rows.push(notes);
         Form {
             title: if new {
                 format!("new · {}", kind.label)
@@ -215,20 +211,18 @@ impl Form {
                 .map(|r| r.edit.text())
                 .unwrap_or_default()
         };
-        let name = part(|k| matches!(k, RowKind::Name));
-        if name.trim().is_empty() {
-            return Err("name it, e.g. sp-deployer".into());
-        }
-        i.path = join_path(
+        i.aliases = import_csv::list(part(|k| matches!(k, RowKind::Aliases)));
+        i.name = part(|k| matches!(k, RowKind::Name)).trim().to_owned();
+        i.path = path_for(
             part(|k| matches!(k, RowKind::Project)),
             part(|k| matches!(k, RowKind::Env)),
-            name,
-        );
-        check_path(&i.path).map_err(|e| e.to_string())?;
+            &i.aliases,
+        )
+        .map_err(|e| e.to_string())?;
         for r in &self.rows {
             let t = r.edit.text();
             match &r.kind {
-                RowKind::Project | RowKind::Env | RowKind::Name => {}
+                RowKind::Project | RowKind::Env | RowKind::Name | RowKind::Aliases => {}
                 RowKind::File => {
                     if t.trim().is_empty() {
                         return Err("name the file to store".into());
@@ -243,15 +237,12 @@ impl Form {
                     }
                 }
                 RowKind::Field { name, .. } => i.set(name, Secret::new(t.trim()), false, now),
-                RowKind::Tags => i.tags = import_csv::list(t),
-                RowKind::Aliases => i.aliases = import_csv::list(t),
                 RowKind::Expires => {
                     i.expires = match t.trim() {
                         "" => None,
                         d => Some(date::parse_input(d).ok_or("expires: use YYYY-MM-DD or 90d")?),
                     }
                 }
-                RowKind::Notes => i.notes = r.edit.secret(),
             }
         }
         if self.new && file.is_none() && i.primary().is_none_or(|f| f.value.is_empty()) {
@@ -1038,7 +1029,7 @@ impl App {
                 let Some((i, f)) = self.selected().and_then(|i| Some((i, i.field(&name)?))) else {
                     return;
                 };
-                if name == "content" && i.value("encoding") == Some("base64") {
+                if name.eq_ignore_ascii_case("content") && i.value("encoding") == Some("base64") {
                     return self.toast_err("a binary file; x writes it to disk");
                 }
                 let e = Effect::Copy {
@@ -1157,7 +1148,7 @@ impl App {
                 .iter()
                 .position(|r| match next {
                     1 => matches!(r.kind, RowKind::Env),
-                    _ => matches!(r.kind, RowKind::Name),
+                    _ => matches!(r.kind, RowKind::Aliases),
                 })
                 .unwrap_or(0);
         }

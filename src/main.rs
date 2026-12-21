@@ -6,6 +6,7 @@ mod env_run;
 mod generate;
 mod health;
 mod import_csv;
+mod import_yaml;
 mod keychain;
 mod kinds;
 mod search;
@@ -159,14 +160,12 @@ pub struct Meta {
     /// YYYY-MM-DD, or days from now such as 90d
     #[arg(long)]
     pub expires: Option<String>,
-    /// Comma-separated
+    /// Label to read, e.g. "Ingest deployer SP"
     #[arg(long)]
-    pub tags: Option<String>,
-    /// Comma-separated other names
+    pub name: Option<String>,
+    /// Comma-separated other names; the path's last part is always the first
     #[arg(long)]
     pub aliases: Option<String>,
-    #[arg(long)]
-    pub notes: Option<String>,
     /// Variable that `rcred run` sets for a field (repeatable)
     #[arg(long, value_name = "FIELD=VAR")]
     pub env: Vec<String>,
@@ -264,6 +263,14 @@ pub enum ImportCmd {
         #[arg(long)]
         overwrite: bool,
     },
+    /// A YAML file of credentials of any kind; see examples/import.yaml.
+    /// Existing ones are updated.
+    Yaml {
+        file: PathBuf,
+        /// Show what would change, without changing anything
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 fn main() {
@@ -313,6 +320,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Cmd::File(c) => commands::file(c),
         Cmd::Ssh(c) => commands::ssh(c),
         Cmd::Import(ImportCmd::Csv { file, overwrite }) => commands::import(&file, overwrite),
+        Cmd::Import(ImportCmd::Yaml { file, dry_run }) => commands::import_yaml(&file, dry_run),
         Cmd::Lock => commands::lock(),
         Cmd::Keychain { mode } => commands::keychain(&mode),
         Cmd::Completions { shell } => {

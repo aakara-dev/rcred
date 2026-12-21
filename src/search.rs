@@ -7,12 +7,8 @@ use crate::vault::Item;
 pub fn score(item: &Item, query: &str) -> Option<i32> {
     let path = item.path.to_lowercase();
     let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
-    let mut other: Vec<String> = item
-        .tags
-        .iter()
-        .chain(&item.aliases)
-        .map(|s| s.to_lowercase())
-        .collect();
+    let mut other: Vec<String> = item.aliases.iter().map(|s| s.to_lowercase()).collect();
+    other.push(item.name.to_lowercase());
     other.push(kinds::get(&item.kind).label.to_lowercase());
     other.push(item.kind.clone());
     other.extend(

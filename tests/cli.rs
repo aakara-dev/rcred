@@ -234,7 +234,7 @@ fn secrets_never_leak() {
             "web/a",
             "-f",
             "username=u",
-            "--notes",
+            "--name",
             "hi",
             "--stdin",
         ],
@@ -431,7 +431,8 @@ fn friendly_failures() {
     let h = Home::new();
     assert!(h.err(&["init", "--password-stdin"]).contains("already"));
     h.ok_in(&["add", "web/jira", "--stdin"], "x");
-    assert!(h.err(&["get", "jira"]).contains("web/jira"), "suggests");
+    // The path's last part is an alias, so a near miss suggests it.
+    assert!(h.err(&["get", "jir"]).contains("web/jira"), "suggests");
     assert!(h.err(&[]).contains("terminal"));
     h.config("thme: nord\n");
     assert!(h.err(&["ls"]).contains("thme"));
@@ -492,6 +493,59 @@ fn projects_and_the_default_tenant() {
         serde_json::from_str(&h.ok(&["list", "-p", "core", "--json"])).unwrap();
     assert_eq!(json[0]["project"], "core");
     assert_eq!(json[0]["env"], "prod");
-    assert_eq!(json[0]["name"], "pat");
-    assert_eq!(json[0]["secret_fields"][0], "pat");
+    assert_eq!(json[0]["alias"], "pat");
+    assert_eq!(json[0]["secret_fields"][0], "TOKEN");
+}
+
+#[test]
+fn yaml_import_adds_then_updates() {
+    let h = Home::new();
+    let example = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/import.yaml");
+    let out = h.ok(&["import", "yaml", example, "--dry-run"]);
+    assert!(out.contains("would add ingest/dev/sp-deployer"), "{out}");
+    assert!(h.ok(&["ls"]).is_empty(), "a dry run writes nothing");
+
+    let out = h.ok(&["import", "yaml", example]);
+    assert!(
+        out.contains("11 new, 0 changed") && out.contains("delete it"),
+        "{out}"
+    );
+    assert_eq!(h.ok(&["get", "tools/github", "--stdout"]), "replace-me");
+    assert_eq!(h.ok(&["get", "gh", "USERNAME", "--stdout"]), "ci-bot");
+    // The same alias in two envs is ambiguous, so it is not guessed.
+    assert!(h.err(&["get", "sp-deployer"]).contains("several"));
+    let out = h.ok(&["import", "yaml", example]);
+    assert!(out.contains("0 new, 0 changed, 11 unchanged"), "{out}");
+
+    std::fs::write(
+        h.path("u.yaml"),
+        "project: ingest\nenv: dev\nitems:\n\
+         - {kind: azure-sp, alias: sp-deployer, fields: {CLIENT_SECRET: rotated}}\n",
+    )
+    .unwrap();
+    let out = h.ok(&["import", "yaml", "u.yaml"]);
+    assert!(
+        out.contains("updated ingest/dev/sp-deployer  (CLIENT_SECRET)"),
+        "{out}"
+    );
+    assert_eq!(
+        h.ok(&["get", "ingest/dev/sp-deployer", "--stdout"]),
+        "rotated"
+    );
+    // The old secret is kept, so undo brings it back.
+    h.ok(&["undo"]);
+    assert_eq!(
+        h.ok(&["get", "ingest/dev/sp-deployer", "--stdout"]),
+        "replace-me"
+    );
+
+    std::fs::write(
+        h.path("k.yaml"),
+        "items:\n- {kind: api, project: ingest, env: dev, alias: sp-deployer, fields: {TOKEN: t}}\n",
+    )
+    .unwrap();
+    assert!(
+        h.err(&["import", "yaml", "k.yaml"])
+            .contains("is azure-sp in the vault")
+    );
 }

@@ -1,6 +1,6 @@
 //! Imports a plaintext CSV: `path` and `password` (or `secret`) columns, plus
-//! optional `kind`, `tags`, `aliases`, `expires`, `notes`; any other column
-//! becomes a field.
+//! optional `kind`, `name`, `aliases`, `expires`; any other column becomes a
+//! field.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -107,9 +107,8 @@ fn item(
         }
         match name.to_lowercase().as_str() {
             "kind" => {}
-            "tags" => i.tags = list(v),
+            "name" => i.name = v.trim().to_owned(),
             "aliases" => i.aliases = list(v),
-            "notes" => i.notes = Secret::new(v),
             "expires" => {
                 i.expires = Some(
                     date::parse_input(v.trim())
@@ -132,6 +131,7 @@ fn item(
             }
         }
     }
+    i.aliases = crate::vault::item::aliases_for(&i.path, &i.aliases);
     Ok(i)
 }
 
@@ -155,7 +155,8 @@ mod tests {
         let i = &v[0];
         assert_eq!(i.path, "web/my site");
         assert_eq!(i.value("password"), Some("a,b "));
-        assert_eq!(i.aliases, ["x", "y"]);
+        // The path's last part comes first: the path is built from it.
+        assert_eq!(i.aliases, ["my site", "x", "y"]);
         assert!(i.field("backup_token").unwrap().secret);
         assert_eq!(i.field("PGHOST").unwrap().env.as_deref(), Some("PGHOST"));
     }

@@ -1,0 +1,140 @@
+# rcred import file: rcred import yaml examples/import.yaml
+#
+# Every value below is a placeholder. A real copy of this file holds secrets
+# in plain text: keep it out of git and delete it after the import.
+#
+# Each item becomes the path project/env/alias, e.g. ingest/dev/sp-deployer.
+#   kind      required: azure-sp, databricks, azure-storage, api, web,
+#             database, service, ssh, note, custom
+#   alias     required: names the path; `aliases: [a, b]` adds more
+#   project   optional: overrides the default at the top
+#   env       optional: overrides the default; leave both out for project/alias
+#   name      optional: a label to read, e.g. "Ingest deployer SP"
+#   expires   optional: YYYY-MM-DD or days from now, e.g. 90d
+#   fields    the kind's fields (below); any other NAME is added too, and is
+#             hidden when it looks secret (…TOKEN, …KEY, …SECRET, PASSWORD…)
+#
+# Importing again updates items that exist: changed secrets move to the old
+# values (f in the TUI), and `rcred undo` reverts each change.
+# Try it first with: rcred import yaml FILE --dry-run
+
+project: ingest        # default project for the items below
+env: dev               # default env
+
+items:
+  # --- Azure service principal: rcred run sets ARM_CLIENT_ID, ARM_CLIENT_SECRET,
+  #     ARM_TENANT_ID, ARM_SUBSCRIPTION_ID (Terraform, az login --service-principal)
+  - kind: azure-sp
+    alias: sp-deployer
+    name: Ingest deployer SP
+    expires: 2027-06-30
+    fields:
+      CLIENT_ID: 00000000-0000-0000-0000-000000000001
+      CLIENT_SECRET: replace-me
+      TENANT_ID: 00000000-0000-0000-0000-0000000000aa      # or set tenant_id in config.yml
+      SUBSCRIPTION_ID: 00000000-0000-0000-0000-0000000000bb
+
+  - kind: azure-sp
+    env: prod
+    alias: sp-deployer
+    name: Ingest deployer SP (prod)
+    expires: 180d
+    fields:
+      CLIENT_ID: 00000000-0000-0000-0000-000000000002
+      CLIENT_SECRET: replace-me
+
+  # --- Databricks: a service principal's personal access token.
+  #     rcred run sets DATABRICKS_HOST and DATABRICKS_TOKEN.
+  - kind: databricks
+    alias: sp-etl
+    name: ETL service principal
+    expires: 90d
+    fields:
+      CLIENT_ID: 00000000-0000-0000-0000-000000000003   # the SP's application id
+      TOKEN: replace-me
+      HOST: https://adb-0000000000000000.0.azuredatabricks.net
+
+  # --- Azure storage: an account key and/or a SAS token.
+  #     rcred run sets AZURE_STORAGE_ACCOUNT, AZURE_STORAGE_KEY, AZURE_STORAGE_SAS_TOKEN.
+  - kind: azure-storage
+    alias: st-landing
+    expires: 2027-01-31
+    fields:
+      ACCOUNT: stlandingdev
+      ACCESS_KEY: replace-me
+      SAS_TOKEN: replace-me
+      SUBSCRIPTION_ID: 00000000-0000-0000-0000-0000000000bb
+      RESOURCE_GROUP: rg-ingest-dev
+
+  # --- API token (GitHub, GitLab, Jira, ...): rcred run sets API_TOKEN, API_URL.
+  - kind: api
+    project: tools
+    env: ""                 # no env: the path is tools/github
+    alias: github
+    aliases: [gh]
+    expires: 2027-03-01
+    fields:
+      USERNAME: ci-bot
+      TOKEN: replace-me
+      URL: https://api.github.com
+      SCOPES: repo, read:org
+
+  # --- Web login
+  - kind: web
+    project: tools
+    env: ""
+    alias: jira
+    fields:
+      USERNAME: someone@example.com
+      PASSWORD: replace-me
+      URL: https://example.atlassian.net
+
+  # --- Database: rcred run sets PG* for postgres, MYSQL_* for mysql, else DB_*.
+  - kind: database
+    alias: pg-dwh
+    fields:
+      ENGINE: postgres
+      HOST: pg-dwh.example.internal
+      PORT: 5432
+      DATABASE: dwh
+      USERNAME: etl_user
+      PASSWORD: replace-me
+
+  # --- Application / service account
+  - kind: service
+    alias: svc-airflow
+    fields:
+      USERNAME: svc_airflow
+      PASSWORD: replace-me
+      DOMAIN: CORP
+      USED_BY: airflow scheduler
+
+  # --- SSH key: the block keeps its line breaks.
+  - kind: ssh
+    project: infra
+    env: ""
+    alias: deploy-key
+    fields:
+      PRIVATE_KEY: |
+        -----BEGIN OPENSSH PRIVATE KEY-----
+        replace-me
+        -----END OPENSSH PRIVATE KEY-----
+      PUBLIC_KEY: ssh-ed25519 AAAAreplace-me deploy@example
+
+  # --- Secure note
+  - kind: note
+    project: infra
+    env: ""
+    alias: break-glass
+    fields:
+      NOTE: |
+        replace-me: steps or values to keep safe
+
+  # --- Anything else: one secret plus any fields you name.
+  - kind: custom
+    alias: sftp-partner
+    fields:
+      USERNAME: partner_upload
+      SECRET: replace-me
+      HOST: sftp.example.com
+      PORT: 22

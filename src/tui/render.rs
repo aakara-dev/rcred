@@ -255,7 +255,7 @@ impl App {
             }
             return vec![Line::from(l)];
         }
-        if i.value("encoding") == Some("base64") && fl.name == "content" {
+        if i.value("encoding") == Some("base64") && fl.name.eq_ignore_ascii_case("content") {
             return vec![Line::from(muted("binary file · x writes it to disk"))];
         }
         fl.value
@@ -276,6 +276,13 @@ impl App {
             Line::raw(""),
         ];
         let label = |s: &str| muted(fit(s, 16));
+        if !i.name.is_empty() {
+            out.push(Line::from(vec![
+                Span::raw("  "),
+                label("name"),
+                Span::raw(one_line(&i.name)),
+            ]));
+        }
         out.push(Line::from(vec![
             Span::raw("  "),
             label("kind"),
@@ -320,14 +327,12 @@ impl App {
                 ),
             ]));
         }
-        for (name, v) in [("tags", &i.tags), ("aliases", &i.aliases)] {
-            if !v.is_empty() {
-                out.push(Line::from(vec![
-                    Span::raw("  "),
-                    label(name),
-                    Span::raw(one_line(&v.join(", "))),
-                ]));
-            }
+        if !i.aliases.is_empty() {
+            out.push(Line::from(vec![
+                Span::raw("  "),
+                label("aliases"),
+                Span::raw(one_line(&i.aliases.join(", "))),
+            ]));
         }
         out.push(Line::from(vec![
             Span::raw("  "),
@@ -351,15 +356,6 @@ impl App {
                 };
                 out.push(Line::styled(format!("  ! {issue}"), fg(c)));
             }
-        }
-        if !i.notes.is_empty() {
-            out.push(Line::raw(""));
-            out.extend(
-                i.notes
-                    .expose()
-                    .lines()
-                    .map(|l| Line::raw(format!("  {}", one_line(l)))),
-            );
         }
         out
     }
@@ -677,7 +673,7 @@ fn render_form(f: &mut Frame, body: Rect, form: &Form) {
     for (n, r) in form.rows.iter().enumerate() {
         let l = form_row(r, n == form.cur && form.adding.is_none());
         if n == form.cur {
-            // Follow the cursor inside long notes too.
+            // Follow the cursor inside long values, such as a key.
             let (before, _) = r.edit.split();
             at = lines.len() + before.matches('\n').count().min(l.len().saturating_sub(1));
         }

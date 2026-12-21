@@ -17,8 +17,8 @@ use crate::vault::git::{Git, redact};
 use crate::vault::{self, Identity, Item, Secret, Vault, recipients};
 use crate::{
     AddArgs, EditArgs, FileCmd, InitArgs, Meta, RecipientsCmd, RecoveryCmd, RotateArgs, SshCmd,
-    clipboard, date, env_run, generate as gen_pw, health, import_csv, keychain as kc, kinds,
-    search, tui,
+    clipboard, date, env_run, generate as gen_pw, health, import_csv, import_yaml, keychain as kc,
+    kinds, search, tui,
 };
 
 /// Plaintext must not end up in a crash dump.
@@ -596,15 +596,13 @@ fn apply_meta(i: &mut Item, m: &Meta) -> Result<()> {
     if let Some(e) = &m.expires {
         i.expires = Some(parse_expiry(e)?);
     }
-    if let Some(t) = &m.tags {
-        i.tags = import_csv::list(t);
+    if let Some(n) = &m.name {
+        i.name = n.trim().to_owned();
     }
     if let Some(a) = &m.aliases {
         i.aliases = import_csv::list(a);
     }
-    if let Some(n) = &m.notes {
-        i.notes = Secret::new(n.as_str());
-    }
+    i.aliases = vault::item::aliases_for(&i.path, &i.aliases);
     for e in &m.env {
         let (k, v) = pair(e)?;
         if !v.is_empty() {
@@ -613,7 +611,7 @@ fn apply_meta(i: &mut Item, m: &Meta) -> Result<()> {
         let f = i
             .fields
             .iter_mut()
-            .find(|f| f.name == k)
+            .find(|f| f.name.eq_ignore_ascii_case(k))
             .with_context(|| format!("no field {k:?}"))?;
         f.env = Some(v.to_owned());
     }
@@ -682,9 +680,8 @@ pub fn edit(a: EditArgs) -> Result<()> {
         && a.remove.is_empty()
         && !a.no_expiry
         && m.expires.is_none()
-        && m.tags.is_none()
-        && m.aliases.is_none()
-        && m.notes.is_none();
+        && m.name.is_none()
+        && m.aliases.is_none();
     if only_path {
         return ui(tui::Start::Edit(a.path));
     }
@@ -694,7 +691,7 @@ pub fn edit(a: EditArgs) -> Result<()> {
         if i.field(f).is_none() {
             bail!("no field {f:?}");
         }
-        i.fields.retain(|x| x.name != *f);
+        i.fields.retain(|x| !x.name.eq_ignore_ascii_case(f));
     }
     for f in &a.secret {
         if i.field(f).is_some_and(|x| !x.secret) {
@@ -795,10 +792,11 @@ fn to_json(i: &Item) -> serde_json::Value {
         .filter(|f| f.secret && !f.value.is_empty())
         .map(|f| &f.name)
         .collect();
-    let (project, env, name) = vault::item::split_path(&i.path);
+    let (project, env, alias) = vault::item::split_path(&i.path);
     serde_json::json!({
-        "path": i.path, "project": project, "env": env, "name": name, "kind": i.kind, "fields": fields, "secret_fields": secrets,
-        "tags": i.tags, "aliases": i.aliases, "expires": i.expires,
+        "path": i.path, "project": project, "env": env, "alias": alias, "name": i.name,
+        "kind": i.kind, "fields": fields, "secret_fields": secrets,
+        "aliases": i.aliases, "expires": i.expires,
         "created": i.created, "updated": i.updated,
     })
 }
@@ -847,6 +845,9 @@ pub fn show(path: &str, json: bool) -> Result<()> {
     }
     println!("{}", i.path);
     let row = |k: &str, v: &str| println!("  {k:<16} {v}");
+    if !i.name.is_empty() {
+        row("name", &clean(&i.name));
+    }
     row("kind", kinds::get(&i.kind).label);
     for f in i.fields.iter().filter(|f| !f.value.is_empty()) {
         let v = if f.secret {
@@ -862,19 +863,11 @@ pub fn show(path: &str, json: bool) -> Result<()> {
     if let Some(e) = &i.expires {
         row("expires", &format!("{e} ({})", days_text(i)));
     }
-    for (k, v) in [("tags", &i.tags), ("aliases", &i.aliases)] {
-        if !v.is_empty() {
-            row(k, &clean(&v.join(", ")));
-        }
+    if !i.aliases.is_empty() {
+        row("aliases", &clean(&i.aliases.join(", ")));
     }
     if !i.history.is_empty() {
         row("old values", &i.history.len().to_string());
-    }
-    if !i.notes.is_empty() {
-        println!();
-        for l in i.notes.expose().lines() {
-            println!("  {}", clean(l));
-        }
     }
     Ok(())
 }
@@ -894,7 +887,7 @@ pub fn get(path: &str, field: Option<&str>, stdout: bool) -> Result<()> {
     if f.value.is_empty() {
         bail!("{} of {} is empty", f.name, i.path);
     }
-    if f.name == "content" && i.value("encoding") == Some("base64") {
+    if f.name.eq_ignore_ascii_case("content") && i.value("encoding") == Some("base64") {
         bail!(
             "{0} is a binary file; use: rcred file get {0:?} DEST",
             i.path
@@ -1184,5 +1177,108 @@ pub fn import(file: &Path, overwrite: bool) -> Result<()> {
         "{} still holds these secrets in plain text; delete it",
         file.display()
     );
+    Ok(())
+}
+
+/// Adds new credentials and updates existing ones from a YAML file. All are
+/// checked before anything is written.
+pub fn import_yaml(file: &Path, dry_run: bool) -> Result<()> {
+    let incoming = import_yaml::read(file)?;
+    let mut ctx = open()?;
+    let now = date::now();
+    let mut new = Vec::new();
+    let mut changed = Vec::new();
+    let mut same = 0;
+    let mut bad = Vec::new();
+    for inc in incoming {
+        let i = inc.item;
+        let Some(cur) = ctx.vault.find(&i.path) else {
+            if i.primary().is_none_or(|f| f.value.is_empty()) {
+                bad.push(format!(
+                    "{}: new, so it needs {}",
+                    i.path,
+                    kinds::get(&i.kind).primary()
+                ));
+            }
+            new.push(i);
+            continue;
+        };
+        if cur.kind != i.kind {
+            bad.push(format!(
+                "{}: is {} in the vault, not {}",
+                i.path, cur.kind, i.kind
+            ));
+            continue;
+        }
+        let mut up = cur.clone();
+        let mut what = Vec::new();
+        for f in i.fields.iter().filter(|f| !f.value.is_empty()) {
+            if up.value(&f.name) != Some(f.value.expose()) {
+                what.push(f.name.clone());
+                up.set(&f.name, f.value.clone(), f.secret, now);
+            }
+        }
+        if i.expires.is_some() && i.expires != up.expires {
+            what.push("expires".into());
+            up.expires = i.expires.clone();
+        }
+        if inc.set_name && i.name != up.name {
+            what.push("name".into());
+            up.name = i.name.clone();
+        }
+        if inc.set_aliases && i.aliases != up.aliases {
+            what.push("aliases".into());
+            up.aliases = i.aliases.clone();
+        }
+        if what.is_empty() {
+            same += 1;
+        } else {
+            changed.push((up, what));
+        }
+    }
+    if !bad.is_empty() {
+        bail!("nothing imported; fix these first:\n  {}", bad.join("\n  "));
+    }
+    let verb = |now: &str, later: &str| {
+        if dry_run {
+            later.to_owned()
+        } else {
+            now.to_owned()
+        }
+    };
+    for i in &new {
+        println!("{} {}  ({})", verb("added", "would add"), i.path, i.kind);
+    }
+    for (i, what) in &changed {
+        println!(
+            "{} {}  ({})",
+            verb("updated", "would update"),
+            i.path,
+            what.join(", ")
+        );
+    }
+    let (added, updated) = (new.len(), changed.len());
+    if !dry_run {
+        if !new.is_empty() {
+            ctx.vault.add(new)?;
+        }
+        for (i, _) in changed {
+            ctx.vault.update(i)?;
+        }
+    }
+    println!(
+        "{}: {added} new, {updated} changed, {same} unchanged",
+        if dry_run {
+            "dry run, nothing written"
+        } else {
+            "done"
+        }
+    );
+    if !dry_run && added + updated > 0 {
+        println!(
+            "{} still holds these secrets in plain text; delete it",
+            file.display()
+        );
+    }
     Ok(())
 }
