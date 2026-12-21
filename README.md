@@ -21,7 +21,7 @@ no server.
 
 ```sh
 brew install aakara-dev/tap/rcred      # Apple Silicon Mac, or Linux (ARM, x86_64)
-rcred --version                        # expected: rcred 0.1.0
+rcred --version                        # expected: rcred 0.2.0
 ```
 
 From source: `cargo install --locked --git https://github.com/aakara-dev/rcred`
